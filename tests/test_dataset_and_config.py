@@ -63,8 +63,28 @@ def test_load_problems_handles_multiline_csv(tmp_path, monkeypatch):
         select_problems(ps, ids=["nope"])
 
 
+def test_mini_is_a_fixed_selection_from_the_full_set(tmp_path, monkeypatch):
+    monkeypatch.setattr(dataset, "resolve", lambda p: tmp_path / p)
+    ids = dataset.SUBSETS["mini"][1]
+    meta = tmp_path / "data/full/meta"
+    meta.mkdir(parents=True)
+    rows = [f"{i},Q,R,,{'yes' if n % 2 else 'no'}" for n, i in enumerate(["hb001", *reversed(ids)])]
+    (meta / "problems.csv").write_text("id,question,answer_rubric,allowed_domains,human_solvable\n"
+                                       + "\n".join(rows) + "\n")
+    assert len(ids) == len(set(ids)) == 10 and dataset.DATASETS == ("preview", "mini", "full")
+    assert dataset.dataset_dir("mini", "data") == dataset.dataset_dir("full", "data")  # one download
+    assert dataset.problem_data_dir("mini", "hb002", "data") == tmp_path / "data/full/problems/hb002"
+    assert [p.id for p in dataset.load_problems("mini", "data")] == list(ids)  # in run order
+    assert len(dataset.load_problems("full", "data")) == 11
+    with pytest.raises(ValueError, match="preview, mini, full"):
+        dataset.dataset_dir("tiny")
+    (meta / "problems.csv").write_text("id,question,answer_rubric,allowed_domains,human_solvable\nhb002,Q,R,,yes\n")
+    with pytest.raises(KeyError, match="hb020"):
+        dataset.load_problems("mini", "data")
+
+
 def test_prompt_never_contains_the_rubric():
-    cfg = load_config("configs/claude_code_preview.yaml")
+    cfg = load_config("configs/claude_code.yaml")
     p = problem()
     text = render_problem_prompt(p, cfg, n_files=3)
     assert "SECRET-ANSWER" not in text and "rubric" not in text.lower()
@@ -78,21 +98,21 @@ def test_prompt_never_contains_the_rubric():
 def test_effective_domains_adds_infra_only_to_proxy(monkeypatch):
     from bmbench.agents.base import make_agent
 
-    cfg = load_config("configs/claude_code_preview.yaml")
+    cfg = load_config("configs/claude_code.yaml")
     told, admitted = effective_domains(problem(), cfg, make_agent(cfg.agent).infra_domains)
     assert "api.anthropic.com" not in told and "api.anthropic.com" in admitted
     assert "files.pythonhosted.org" in admitted
     monkeypatch.setenv("LITELLM_BASE_URL", "https://models.example.edu/v1/chat/completions")
-    codex = load_config("configs/codex_preview.yaml")
+    codex = load_config("configs/codex.yaml")
     _, admitted = effective_domains(problem(), codex, make_agent(codex.agent).infra_domains)
     assert "models.example.edu" in admitted and "api.anthropic.com" not in admitted
-    cfg = load_config("configs/claude_code_preview.yaml", ["sandbox.override_allowed_domains=[]"])
+    cfg = load_config("configs/claude_code.yaml", ["sandbox.override_allowed_domains=[]"])
     told, admitted = effective_domains(problem(), cfg)
     assert told == [] and "ncbi.nlm.nih.gov" not in admitted
 
 
 def test_config_overrides_and_unknown_keys():
-    cfg = load_config("configs/claude_code_preview.yaml",
+    cfg = load_config("configs/claude_code.yaml",
                       ["agent.effort=high", "n_attempts=2", "dataset.problem_ids=[hb035,hb020]"])
     assert cfg.agent.effort == "high" and cfg.n_attempts == 2
     assert cfg.dataset.problem_ids == ["hb035", "hb020"]

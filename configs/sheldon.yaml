@@ -1,8 +1,7 @@
-# SHELDON (github.com/stanford-oval/sheldon @ 7fbf027, unmodified) on BioMysteryBench-full
-# (90 problems), under the same settings as configs/sheldon_preview.yaml and the same
-# sandbox, prompt, limits and judge as configs/claude_code_full.yaml and configs/codex_full.yaml.
-# Problems run one at a time: each one's data is downloaded before its attempts and
-# deleted after them.
+# SHELDON (github.com/stanford-oval/sheldon @ 7fbf027) on BioMysteryBench, under the same
+# sandbox, prompt, limits and judge as configs/claude_code.yaml and configs/codex.yaml.
+# Unmodified as given; adapted SHELDON with --set 'agent.adaptations=[all]' (README,
+# Adapted SHELDON).
 # The model is reached through the LiteLLM proxy in LITELLM_BASE_URL (.env), over the
 # Responses API (bmbench/agents/sheldon_runtime). Why each SHELDON value: README, section SHELDON.
 # The run folder is named from the settings (see auto_run_name in bmbench/config.py).
@@ -10,9 +9,9 @@ n_attempts: 3           # attempts per problem
 concurrency: 2
 
 dataset:
-  name: full
-  problem_ids: null
-  human_solvable: null
+  name: mini            # preview (5 problems) | mini (10) | full (90); see README, Datasets
+  problem_ids: null     # null = every problem in the dataset
+  human_solvable: null  # or "yes" / "no"
   delete_after_problem: true
 
 agent:
@@ -21,6 +20,7 @@ agent:
   effort: high
   usd_per_mtok: [0.10, 0.01, 0.50]   # input, cached input, output (proxy price list)
   finalize_timeout_s: 300   # at the limit its commands are stopped; it then has 5 min for its own finalize stage
+  adaptations: []          # bmbench's changes to SHELDON, by name, or [all]; [] is SHELDON unmodified
   sheldon:                  # SHELDON's own Config fields
     method: sheldon
     engine: toolloop

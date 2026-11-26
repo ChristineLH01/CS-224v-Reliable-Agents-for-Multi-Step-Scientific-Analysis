@@ -16,7 +16,8 @@ from pathlib import Path
 
 from bmbench.agents.sheldon import SHELDON_COMMIT
 from bmbench.config import REPO_ROOT, SECRET_ENV, load_config, load_dotenv, resolve
-from bmbench.dataset import PREPARED_MARKER, dataset_dir, dir_size, load_problems, prepare, select_problems
+from bmbench.dataset import (DATASETS, PREPARED_MARKER, dataset_dir, dir_size, load_problems, prepare, released,
+                             select_problems)
 
 
 def _ids(text: str | None) -> list[str] | None:
@@ -124,7 +125,7 @@ async def _doctor(a: argparse.Namespace) -> int:
         report(True, f"dataset {cfg.dataset.name}", f"{len(problems)} problems; data on disk for {len(ready)}{rest}")
     except FileNotFoundError:
         report(True, f"dataset {cfg.dataset.name}", "not downloaded yet; `run` fetches it")
-    if cfg.dataset.name == "full":
+    if released(cfg.dataset.name) == "full":
         report(bool(os.environ.get("HF_TOKEN")), "HF_TOKEN for the gated full set", "" if os.environ.get("HF_TOKEN") else "missing")
     judge_ok = True
     if uses_claude(cfg.grader):
@@ -279,12 +280,12 @@ def main(argv: list[str] | None = None) -> None:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def with_config(sp: argparse.ArgumentParser) -> None:
-        sp.add_argument("-c", "--config", default="configs/claude_code_preview.yaml")
+        sp.add_argument("-c", "--config", default="configs/claude_code.yaml")
         sp.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                         help="override a config field, e.g. --set agent.effort=high (repeatable)")
 
     sp = sub.add_parser("prepare", help="download + extract a dataset")
-    sp.add_argument("--dataset", choices=["preview", "full"], default="preview")
+    sp.add_argument("--dataset", choices=DATASETS, default="preview")
     sp.add_argument("--root", default="data")
     sp.add_argument("--ids", help="comma-separated problem ids (default: all)")
     sp.add_argument("--force", action="store_true", help="re-extract problems already prepared")
@@ -292,7 +293,7 @@ def main(argv: list[str] | None = None) -> None:
     sp.set_defaults(fn=cmd_prepare)
 
     sp = sub.add_parser("problems", help="list problems (never prints the rubric)")
-    sp.add_argument("--dataset", choices=["preview", "full"], default="preview")
+    sp.add_argument("--dataset", choices=DATASETS, default="preview")
     sp.add_argument("--root", default="data")
     sp.add_argument("--human-solvable", choices=["yes", "no"])
     sp.set_defaults(fn=cmd_problems)

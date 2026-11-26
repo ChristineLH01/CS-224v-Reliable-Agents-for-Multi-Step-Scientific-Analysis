@@ -317,7 +317,7 @@ def test_config_picks_the_adapted_method_only_when_something_is_on(tmp_path):
     cfg = driver.build_config(base, tmp_path / "task.json", 60)
     assert cfg.method == "sheldon" and "adaptations" not in cfg.params
     cfg = driver.build_config({**base, "adaptations": ["all"]}, tmp_path / "task.json", 60)
-    assert cfg.method == METHOD and cfg.params["adaptations"] == list(ADAPTATIONS)
+    assert cfg.method == METHOD and cfg.params["adaptations"] == ["early_stop", "coordinated_tests"]
     with pytest.raises(ValueError, match="method: sheldon"):
         driver.build_config({"sheldon": {"method": "direct"}, "adaptations": ["early_stop"]}, tmp_path / "t", 60)
 
@@ -383,6 +383,41 @@ def test_gate_counts_only_verified_citations():
     s = case()  # o1-o3 support h1; o4, o5 refute h2
     g = gate(s, closed(s, support=["o1", "o4", "o2", "o99"]))
     assert g.passed and g.ignored == ["o4", "o99"]
+
+
+def test_gate_waives_an_open_issue_about_a_ruled_out_rival():
+    s = case()  # rivals h2 (+0 -2) and h3 (+1 -3), both ruled out
+    issue = {"issue": "a definitive test of candidate 2 was not run", "about": "[H2]"}
+    g = gate(s, closed(s, open_issues=[issue]))
+    assert g.passed and g.waived == ["h2: a definitive test of candidate 2 was not run"]
+    held = gate(s, closed(s, open_issues=[issue]), waive_ruled_out=False)  # revision 2
+    assert not held.passed and held.failed == ["open: a definitive test of candidate 2 was not run"]
+
+
+@pytest.mark.parametrize(("make", "about"), [
+    (lambda: case(), ""),  # the lead's answer, the question, or nothing named
+    (lambda: case(), "h1"),  # the lead
+    (lambda: case(), "h4"),  # a hypothesis that is no rival
+    (lambda: case(), "h9"),  # no such hypothesis
+    (lambda: case(), "h2, h3"),  # more than one rival
+    (lambda: case(rivals=((3, 3),)), "h2"),  # a rival the record does not rule out
+])
+def test_gate_keeps_every_other_open_issue(make, about):
+    s = make()
+    g = gate(s, closed(s, open_issues=[{"issue": "still unresolved", "about": about}]))
+    assert not g.passed and "open: still unresolved" in g.failed and not g.waived
+
+
+def test_gate_waives_a_caveat_and_no_other_kind():
+    s = case()
+    caveat = {"issue": "no second method corroborates the match", "kind": "caveat"}
+    g = gate(s, closed(s, open_issues=[caveat]))
+    assert g.passed and g.waived == ["caveat: no second method corroborates the match"]
+    assert not gate(s, closed(s, open_issues=[caveat]), waive_caveats=False).passed  # revision 3
+    for kind in ("pending", "needed", "ambiguity", "alternative"):
+        held = gate(s, closed(s, open_issues=[caveat, {"issue": "unresolved", "kind": kind}]))
+        assert not held.passed and held.failed == ["open: unresolved"], kind
+    assert not gate(s, closed(s, open_issues=["plain text, kind not given"])).passed  # counts as needed
 
 
 def test_gate_refuses_no_reply():
@@ -490,3 +525,232 @@ def test_selftest_checks_early_stop_when_it_is_on(monkeypatch):
     out = io.StringIO()
     assert driver.selftest(conf, out)
     assert json.loads(out.getvalue().splitlines()[-1])["checks"]["early stop checked"] is True
+
+
+# -- coordinated_tests --------------------------------------------------------------------
+
+import fcntl  # noqa: E402
+import hashlib  # noqa: E402
+
+from sheldon.core.probes import ProbeResult, ProbeSet, Retrieval, ShellProbe  # noqa: E402
+from sheldon.core.types import Usage  # noqa: E402
+from sheldon.methods.sheldon import candidate_analysis  # noqa: E402
+
+from bmb_sheldon.adapted import coordinated_tests as ct  # noqa: E402
+
+#: SHELDON 7fbf027's test stage, which `Coordinator.run_all` stands in for: same steps.
+SHELDON_RUN_ALL = '''async def run_all(run: Run, hids: list[str]) -> Usage:
+    """Every chosen hypothesis at once; each writes only its own files."""
+    hs = [run.state.hypotheses[h] for h in hids if h in run.state.hypotheses]
+    if run.param("candidate_analysis_concurrent", True):
+        results = await asyncio.gather(*(one(run, h) for h in hs))
+    else:
+        results = [await one(run, h) for h in hs]
+    usage = Usage()
+    for u in results:
+        usage += u
+    return usage
+'''
+
+
+class Log:
+    def __init__(self):
+        self.events = []
+
+    def log(self, kind, **fields):
+        self.events.append({"kind": kind, **fields})
+
+
+def coordinator(tmp_path, grace_s=ct.GRACE_S) -> ct.Coordinator:
+    work = tmp_path / "workspace"
+    (work / "data").mkdir(parents=True, exist_ok=True)
+    return ct.Coordinator(workspace=work.resolve(), trace=Log(), grace_s=grace_s)
+
+
+def test_coordinated_test_stage_mirrors_sheldons():
+    assert inspect.getsource(candidate_analysis.run_all) == SHELDON_RUN_ALL
+
+
+def test_call_allowances_stay_sheldons():
+    assert AdaptedSheldon(adaptations=["all"]).param("candidate_analysis_probe_calls", 12) == 12
+
+
+def test_a_test_command_opens_in_its_folder_and_shows_its_retrieval_id(tmp_path):
+    co = coordinator(tmp_path)
+    tools = ct.CoordinatedProbes.wrap(ProbeSet([ShellProbe(cwd=co.workspace)]), co)
+    command = {"command": "pwd; ls data"}
+
+    async def scenario():
+        outside = await tools.view().dispatch("run_shell", command)
+        scope = co.scope_for(1, "h2")
+
+        async def inside():
+            ct._current.set(scope)
+            view = tools.view()
+            return await view.dispatch("run_shell", command), view
+
+        mine, view = await asyncio.create_task(inside())
+        scope.overdue_at = time.monotonic()
+
+        async def late():
+            ct._current.set(scope)
+            return await view.dispatch("run_shell", command)
+
+        return outside, mine, await asyncio.create_task(late()), scope
+
+    outside, mine, reminded, scope = asyncio.run(scenario())
+    assert outside.summary.split("\n")[0] == str(co.workspace)  # other stages: unchanged
+    assert mine.summary.startswith(f"[r2] {co.workspace}/tests/r1-h2")
+    assert (co.workspace / "tests" / "r1-h2" / "data").resolve() == (co.workspace / "data").resolve()
+    assert [r.id for r in tools.record] == ["r1", "r2", "r3"] and not tools.record[1].result.summary.startswith("[r2]")
+    # past the grace window the command still runs; its result says the round is waiting
+    assert reminded.summary.startswith("[The other tests of this round finished more than 7 minutes ago")
+    assert f"\n[r3] {co.workspace}/tests/r1-h2" in reminded.summary and scope.reminded == 1
+
+
+def test_brief_puts_the_hypothesis_own_evidence_first_and_lists_the_files(tmp_path):
+    co = coordinator(tmp_path)
+    s = State()
+    h1, h2 = s.add("Bacterial.", "", "", 1), s.add("Human.", "", "", 1)
+    for i in range(6):
+        s.observe(f"finding {i} " + "x" * 200, "evidence", [f"r{i + 1}"], 1, "local",
+                  [{"hypothesis": (h2 if i == 0 else h1).id, "relation": "refutes" if i == 0 else "supports",
+                    "why": "scripted"}])
+    co.run = SimpleNamespace(state=s)
+    w = co.workspace
+    (w / "data" / "reads.fq").write_text("@r\nACGT\n")
+    for rel in ("tests/r1-h1/blast.tsv", "shared/0a1b2c3d-ref.fa.gz", "notes.txt"):
+        (w / rel).parent.mkdir(parents=True, exist_ok=True)
+        (w / rel).write_text("x" * 2048)
+    for rel in ("shared/0a1b2c3d-ref.fa.gz.lock", "shared/9-big.gz.part", ".hidden"):
+        (w / rel).write_text("")
+    scope = co.scope_for(2, "h2")
+    text = co.brief(scope, "candidate_analysis.h2.1")
+    assert "you are\nstill testing h2" in text and "- [o1] finding 0" in text and "  - refutes h2: scripted" in text
+    assert "[region `evidence`, sources r1]" in text and "- reads.fq (8 B)" in text
+    for shown in ("tests/r1-h1/blast.tsv (2.0 KB)", "shared/0a1b2c3d-ref.fa.gz", "notes.txt"):
+        assert shown in text
+    for hidden in (".lock", ".part", ".hidden", "data/reads.fq", "r2-h2/data"):
+        assert hidden not in text.split("**Files written earlier")[1].split("**Working")[0]
+    assert f"`{scope.folder}`" in text and "fetch <url>" not in text
+    event = co.trace.events[-1]
+    assert event["kind"] == ct.EVENT_BRIEF and (event["hypothesis"], event["observations"]) == ("h2", 6)
+    tight, shown, left = ct.render_observations(s, "h2", limit=600)
+    assert "- [o1] finding 0" in tight and (shown, left) == (2, 4) and "(4 older observations left out" in tight
+    assert "- [o6]" in tight  # then the newest
+
+
+def test_brief_lists_the_downloads_and_lookups_already_made(tmp_path):
+    co = coordinator(tmp_path)
+    w = co.workspace
+    shell, test_shell = ShellProbe(cwd=w), ShellProbe(cwd=w / "tests" / "r1-h1")
+    hg38 = "https://hgdownload.soe.ucsc.edu/goldenPath/hg38/bigZips/hg38.fa.gz"
+    ensembl = "https://rest.ensembl.org/lookup/id/ENSG00000178498?content-type=application/json"
+    co.record += [
+        Retrieval("r1", shell, {"command": "ls data"}, ProbeResult("x", evidence=[{"exit": 0, "changed": []}])),
+        Retrieval("r2", test_shell, {"command": f"curl -L -o hg38.fa.gz {hg38}"},
+                  ProbeResult("", evidence=[{"exit": 0, "changed": ["hg38.fa.gz"]}])),
+        Retrieval("r3", shell, {"command": f"curl -s '{ensembl}'"}, ProbeResult("{}", evidence=[{"exit": 0, "changed": []}])),
+        Retrieval("r4", shell, {"command": "for u in https://a.org/x https://b.org/y; do curl -f $u; done"},
+                  ProbeResult("404", evidence=[{"exit": 22, "changed": []}])),
+        Retrieval("r5", shell, {"command": "python -c 'import urllib.request as u; u.urlopen(\"https://slow.org/q\")'"},
+                  ProbeResult("timed out after 600s", ok=False)),
+    ]
+    text = co.brief(co.scope_for(2, "h3"), "candidate_analysis.h3.1")
+    section = text.split("**Downloads and lookups already made**")[1].split("**Input files**")[0]
+    assert [line for line in section.splitlines() if line.startswith("- [")] == [
+        "- [r5] https://slow.org/q: timed out",
+        "- [r4] https://a.org/x (+1 more URL): failed (exit 22)",
+        f"- [r3] {ensembl}: ok, output in [r3]",
+        f"- [r2] {hg38}: ok, wrote tests/r1-h1/hg38.fa.gz",
+    ]
+    assert "$SHELDON_RETRIEVALS/<id>.json" in section and co.trace.events[-1]["lookups"] == 4
+    assert ct.render_lookups([], w) == ("(none yet)", 0)
+
+
+def test_grace_window_reminds_only_the_last_test(tmp_path, monkeypatch):
+    co = coordinator(tmp_path, grace_s=0.2)
+
+    async def one(run, h):
+        if h.id == "h2":  # the slow test: carries on past the window, and is never stopped
+            start = time.monotonic()
+            while ct.current().overdue_at is None and time.monotonic() - start < 5:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.1)
+            return Usage(calls=2)
+        await asyncio.sleep(0.05 if h.id == "h1" else 0.1)
+        return Usage(calls=1)
+
+    monkeypatch.setattr(candidate_analysis, "one", one)
+    s = State()
+    for st in ("A.", "B.", "C."):
+        s.add(st, "", "", 1)
+    run = SimpleNamespace(state=s, round=1, param=lambda k, d=None: d)
+    t0 = time.monotonic()
+    usage = asyncio.run(co.run_all(run, ["h1", "h2", "h3"]))
+    assert usage.calls == 4 and 0.35 < time.monotonic() - t0 < 2
+    assert [(c.hypothesis, c.round) for c in co.overdue] == [("h2", 1)]
+    grace = [e for e in co.trace.events if e["kind"] == ct.EVENT_GRACE]
+    assert grace == [{"kind": ct.EVENT_GRACE, "round": 1, "hypothesis": "h2", "after_s": 0.2}]
+    [late] = co.summary()["overdue_tests"]
+    assert (late["round"], late["hypothesis"], late["reminded"]) == (1, "h2", 0) and 0.05 < late["ran_on_s"] < 1
+
+    co2 = coordinator(tmp_path / "quick", grace_s=0.5)  # everything done inside the window: nothing cut
+
+    async def quick(run, h):
+        await asyncio.sleep(0.05)
+        return Usage()
+
+    monkeypatch.setattr(candidate_analysis, "one", quick)
+    asyncio.run(co2.run_all(run, ["h1", "h2"]))
+    assert co2.overdue == [] and not [e for e in co2.trace.events if e["kind"] == ct.EVENT_GRACE]
+
+
+def test_coordinated_tests_run_end_to_end_and_leave_sheldon_as_it_was(monkeypatch):
+    for var in ("SHELDON_RUNS", "SHELDON_DATA", "SHELDON_CACHE"):
+        monkeypatch.setenv(var, os.environ.get(var, ""))
+
+    def attempt(adaptations):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "workspace"
+            (work / "data").mkdir(parents=True)
+            (work / "data" / "sample.fa").write_text(">s\nACGT\n")
+            conf = {"sheldon": {"model": "gpt-6-luna", "effort": "high", "max_rounds": 3, "max_calls": None,
+                                "max_usd": None, "params": {"mode": "session", "rounds": 3, "n_initial": 3,
+                                                            "select_k": 3, "probes": ["run_shell"]}},
+                    "adaptations": adaptations, "workdir": str(work), "home": str(Path(tmp) / "home")}
+            result = asyncio.run(driver.run_sheldon("## Question\n\nWhich organism?\n", conf, 300, io.StringIO(),
+                                                    llm=selftest_script.fake_llm(model="gpt-6-luna")))
+            events = [json.loads(x) for x in next(Path(result["run_dir"]).glob("traces/*.jsonl")).read_text().splitlines()]
+            records = [json.loads(p.read_text()) for p in Path(result["run_dir"]).glob("retrievals/*/r*.json")]
+            return result, events, records, work.resolve()
+
+    result, events, records, work = attempt(["coordinated_tests"])
+    assert not result["error"] and result["answer"] == selftest_script.ANSWER
+    assert candidate_analysis.run_all.__qualname__ == "run_all"  # SHELDON's own again after the run
+    tests = [e for e in events if e["kind"] == "llm" and e.get("tag", "").startswith("candidate_analysis")]
+    firsts = [e for e in tests if len(e["messages"]) == 1]
+    assert firsts and all("## What this attempt already has" in str(e["messages"][0]["content"]) for e in firsts)
+    shown = [e["summary"] for e in events if e["kind"] == "tool"]
+    assert shown and all(re.match(r"\[r\d+\] BMB_SELFTEST_MARK 1 files in " + re.escape(str(work)) + r"/tests/r1-h\d", x)
+                         for x in shown)
+    assert all(not str(r["summary"]).startswith("[r") for r in records)  # the record is SHELDON's own
+    assert result["coordinated_tests"]["briefs"] == len(firsts) and result["coordinated_tests"]["overdue_tests"] == []
+
+    base, base_events, _records, base_work = attempt([])
+    assert "coordinated_tests" not in base and not any(e["kind"] == ct.EVENT_BRIEF for e in base_events)
+    assert all(e["summary"].startswith(f"BMB_SELFTEST_MARK 1 files in {base_work}\n")
+               for e in base_events if e["kind"] == "tool")
+
+
+def test_selftest_checks_coordinated_tests_when_on(monkeypatch):
+    for var in ("SHELDON_RUNS", "SHELDON_DATA", "SHELDON_CACHE"):
+        monkeypatch.setenv(var, os.environ.get(var, ""))
+    conf = {"sheldon": {"model": "gpt-6-luna", "effort": "high", "max_rounds": 3, "max_calls": None,
+                        "max_usd": None, "params": {"mode": "session", "rounds": 3, "n_initial": 3, "select_k": 3,
+                                                    "probes": ["run_shell"]}}, "adaptations": ["coordinated_tests"]}
+    out = io.StringIO()
+    assert driver.selftest(conf, out)
+    checks = json.loads(out.getvalue().splitlines()[-1])["checks"]
+    for name in ("tests ran in their own folders", "tests briefed", "results show retrieval ids"):
+        assert checks[name] is True

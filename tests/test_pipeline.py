@@ -167,11 +167,11 @@ def test_one_prompt_per_question_and_changes_are_refused(tmp_path):
 def test_run_names_follow_the_settings():
     from bmbench.config import load_config
 
-    assert load_config("configs/claude_code_preview.yaml").run_name == \
-        "preview_claude-code_opus-5-5_high_timeout-1h_3-attempts"
-    assert load_config("configs/codex_full.yaml", ["sandbox.timeout_s=5400", "n_attempts=1"]).run_name == \
-        "full_codex_gpt-6-1-sol_high_timeout-90min_1-attempt"
-    assert load_config("configs/codex_full.yaml", ["run_name=mine"]).run_name == "mine"
+    assert load_config("configs/claude_code.yaml").run_name == \
+        "mini_claude-code_opus-5-5_high_timeout-1h_3-attempts"
+    assert load_config("configs/codex.yaml", ["dataset.name=full", "sandbox.timeout_s=5400", "n_attempts=1"]
+                       ).run_name == "full_codex_gpt-6-1-sol_high_timeout-90min_1-attempt"
+    assert load_config("configs/codex.yaml", ["run_name=mine"]).run_name == "mine"
     assert attempt_dir(tmp := runner.Path("/r"), "hb035", 2) == tmp / "problems" / "hb035" / "attempt-2"
 
 

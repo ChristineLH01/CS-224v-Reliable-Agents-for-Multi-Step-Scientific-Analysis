@@ -1,11 +1,14 @@
-# Claude Code (unchanged) on the 5-problem BioMysteryBench preview.
-# Every field not listed here takes its default from bmbench/config.py.
+# Claude Code (unchanged) on BioMysteryBench.
+# Every field not listed here takes its default from bmbench/config.py. Any field can be
+# set on the command line, which wins over this file: --set dataset.name=full.
 # The run folder is named from the settings (see auto_run_name in bmbench/config.py).
 n_attempts: 3           # attempts per problem
 concurrency: 2        # 2 × (4 CPUs, 3.5 GB) fits Docker Desktop's 8 CPUs / 7.6 GB
 
 dataset:
-  name: preview
+  name: mini            # preview (5 problems) | mini (10) | full (90); see README, Datasets
+  problem_ids: null     # null = every problem in the dataset
+  human_solvable: null  # or "yes" / "no"
   delete_after_problem: true   # each problem's data is downloaded before its attempts, deleted after
 
 agent:

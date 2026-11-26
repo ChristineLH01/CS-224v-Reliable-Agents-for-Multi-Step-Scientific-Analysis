@@ -1,6 +1,9 @@
 """BioMysteryBench problems and data: download, extract, load.
 
-Layout under `data/<dataset>/`:
+Two datasets are released (`preview`, `full`); `mini` is our fixed selection from `full`
+(SUBSETS) and shares its download, so its data sits under `data/full/`.
+
+Layout under `data/<released dataset>/`:
 
     meta/problems.csv      id, question, answer_rubric, allowed_domains, human_solvable
     meta/README.md, meta/CHANGELOG.md
@@ -26,6 +29,13 @@ REPOS = {
     "preview": "Anthropic/BioMysteryBench-preview",
     "full": "Anthropic/BioMysteryBench-full",
 }
+#: fixed selections from a released dataset: name -> (released dataset, problem ids in run order).
+#: mini: the 5 preview problems and 5 more from the full set; 5 human-solvable, 5 human-hard.
+SUBSETS = {
+    "mini": ("full", ("hb002", "hb020", "recqgsfxqqodhjens", "hb024", "hb035",
+                      "hb048", "rec5qx7nedrwk4zog", "hb010", "recaikavdwoimjy3b", "recsvhviava5okg19")),
+}
+DATASETS = ("preview", "mini", "full")
 META_FILES = ("problems.csv", "README.md", "CHANGELOG.md")
 PREPARED_MARKER = ".bmbench_prepared"
 _SKIP_PARTS = {"__MACOSX", ".DS_Store"}
@@ -48,10 +58,17 @@ class Problem:
         }
 
 
-def dataset_dir(name: str, root: str | Path = "data") -> Path:
+def released(name: str) -> str:
+    """The released dataset `name` draws from: itself, or a subset's source."""
+    if name in SUBSETS:
+        return SUBSETS[name][0]
     if name not in REPOS:
-        raise ValueError(f"unknown dataset {name!r}; one of {sorted(REPOS)}")
-    return resolve(root) / name
+        raise ValueError(f"unknown dataset {name!r}; one of {', '.join(DATASETS)}")
+    return name
+
+
+def dataset_dir(name: str, root: str | Path = "data") -> Path:
+    return resolve(root) / released(name)
 
 
 def problem_data_dir(name: str, problem_id: str, root: str | Path = "data") -> Path:
@@ -71,6 +88,7 @@ def parse_domains(raw: str) -> tuple[str, ...]:
 
 
 def load_problems(name: str, root: str | Path = "data") -> list[Problem]:
+    """Every problem of `name`, a subset's in its own order."""
     path = dataset_dir(name, root) / "meta" / "problems.csv"
     if not path.is_file():
         raise FileNotFoundError(f"{path} not found; run `bmbench prepare --dataset {name}` first")
@@ -88,6 +106,8 @@ def load_problems(name: str, root: str | Path = "data") -> list[Problem]:
                 human_solvable=(row.get("human_solvable") or "").strip().lower(),
             )
         )
+    if name in SUBSETS:
+        problems = select_problems(problems, list(SUBSETS[name][1]))
     return problems
 
 
@@ -182,7 +202,7 @@ def prepare(
 
 def prepare_meta(name: str, root: str | Path = "data", token: str | None = None) -> None:
     """problems.csv (questions, rubrics, allowed domains) plus the dataset's README."""
-    repo = REPOS[name]
+    repo = REPOS[released(name)]
     meta, _pdir, dl = _dirs(name, root)
     token = token or os.environ.get("HF_TOKEN") or None
     for fn in META_FILES:
@@ -194,7 +214,7 @@ def prepare_meta(name: str, root: str | Path = "data", token: str | None = None)
                 raise RuntimeError(
                     f"could not download problems.csv from {repo}: {e}\n"
                     + ("(the full set is gated: accept its terms on Hugging Face and set HF_TOKEN)"
-                       if name == "full" else "")
+                       if released(name) == "full" else "")
                 ) from e
             print(f"  note: {fn} not downloaded ({e})")
 
@@ -210,7 +230,7 @@ def prepare_problems(
     """Download and extract each problem's data (the full set: one zip per problem)."""
     from huggingface_hub.errors import EntryNotFoundError, RemoteEntryNotFoundError  # noqa: PLC0415
 
-    repo = REPOS[name]
+    repo = REPOS[released(name)]
     _meta, pdir, dl = _dirs(name, root)
     token = token or os.environ.get("HF_TOKEN") or None
     problems = load_problems(name, root)
@@ -220,7 +240,7 @@ def prepare_problems(
         print(f"{name}: all {len(wanted)} requested problems already prepared")
         return wanted
 
-    if name == "preview":
+    if released(name) == "preview":
         archive = _hf_download(repo, "data.zip", dl, token)
         for i in todo:
             if (pdir / i).exists():

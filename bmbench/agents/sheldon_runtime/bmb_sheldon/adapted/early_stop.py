@@ -5,7 +5,8 @@ none (the answer is graded on the host afterwards). This change asks, after roun
 exploit stage and only when another round would follow, whether the record already
 closes the case the way a differential diagnosis is closed: the lead answers what was
 asked, data evidence establishes it, every rival answer was tested and ruled out, and
-nothing is left open.
+nothing is left open (a further test of a rival the record already rules out is not, nor
+is a general limit of the evidence that points to no specific different answer).
 
 The decision is split like SHELDON's scored tests, where the model proposes and the
 harness measures:
@@ -28,10 +29,10 @@ import re
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sheldon.methods.sheldon.state import SHELVED, State
 from sheldon.methods.stage import Prompt, split_source
 
@@ -41,10 +42,29 @@ STOP_REASON = "settled"
 EVENT, TAG = "early_stop.check", "early_stop"
 #: verified observations the lead's `support` must cite: each a `supports` verdict on the lead
 MIN_SUPPORT = 1
+#: an open issue about one rival that SHELDON's record already rules out does not hold the
+#: stop (revision 3): the counts decide whether a rival is ruled out, as in condition 3
+WAIVE_RULED_OUT = True
+#: an open issue that is only a caveat, a general limit of the evidence that points to no
+#: specific different answer, does not hold the stop (revision 4)
+WAIVE_CAVEATS = True
 
 PROMPT_DIR = Path(__file__).resolve().parent / "prompts"
 _env = Environment(loader=FileSystemLoader(str(PROMPT_DIR)), undefined=StrictUndefined, autoescape=False,
                    trim_blocks=True, lstrip_blocks=True)  # the settings of SHELDON's own prompts.py
+
+
+class OpenIssue(BaseModel):
+    issue: str = Field(default="", description="The unresolved point, in one line")
+    about: str = Field(default="", description="Id of the rival hypothesis the issue is about, when it is about "
+                                               "that one rival only; otherwise empty")
+    kind: Literal["pending", "needed", "ambiguity", "alternative", "caveat"] = Field(
+        default="needed", description="pending: a lookup or computation failed, timed out or has not returned; "
+                                      "needed: the record says a test is still needed to decide the answer; "
+                                      "ambiguity: a part of the question is read in more than one way; "
+                                      "alternative: it points to a specific different answer; "
+                                      "caveat: a general limit of the evidence that points to no specific "
+                                      "different answer")
 
 
 class StopCheckOut(BaseModel):
@@ -58,9 +78,15 @@ class StopCheckOut(BaseModel):
     rivals: list[str] = Field(default_factory=list, description="Ids of hypotheses that state a different answer")
     untested_rivals: list[str] = Field(default_factory=list, description="Other specific answers the record "
                                                                          "mentions that no hypothesis states")
-    open_issues: list[str] = Field(default_factory=list, description="Anything unresolved that could change the "
-                                                                     "answer")
+    open_issues: list[OpenIssue] = Field(default_factory=list, description="Anything unresolved that could change "
+                                                                           "the answer")
     notes: str = Field(default="", description="One or two sentences on where the case stands")
+
+    @field_validator("open_issues", mode="before")
+    @classmethod
+    def _plain_issues(cls, v: Any) -> Any:
+        """An issue given as plain text is about nothing in particular."""
+        return [{"issue": x} if isinstance(x, str) else x for x in v] if isinstance(v, list) else v
 
 
 def render_prompt(question: str, state: State, summary: str) -> Prompt:
@@ -93,12 +119,16 @@ class GateResult:
     evidence: dict[str, list[int]] = field(default_factory=dict)
     #: cited `support` ids that are not a `supports` verdict on the lead: not counted
     ignored: list[str] = field(default_factory=list)
+    #: open issues that do not hold the stop: about a rival the record rules out, or a caveat
+    waived: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return {"passed": self.passed, "failed": self.failed, "evidence": self.evidence, "ignored": self.ignored}
+        return {"passed": self.passed, "failed": self.failed, "evidence": self.evidence, "ignored": self.ignored,
+                "waived": self.waived}
 
 
-def gate(state: State, out: StopCheckOut | None, min_support: int = MIN_SUPPORT) -> GateResult:
+def gate(state: State, out: StopCheckOut | None, min_support: int = MIN_SUPPORT,
+         waive_ruled_out: bool = WAIVE_RULED_OUT, waive_caveats: bool = WAIVE_CAVEATS) -> GateResult:
     """All four conditions, checked against SHELDON's own state:
 
     1. answer    a candidate answer that covers the whole question
@@ -108,13 +138,22 @@ def gate(state: State, out: StopCheckOut | None, min_support: int = MIN_SUPPORT)
     3. rivals    at least one rival hypothesis, every rival ruled out (more refuting than
                  supporting observations: negative net, the count SHELDON ranks by), and no
                  untested rival answer
-    4. open      no open issue
+    4. open      no open issue, except
+                 - (with `waive_ruled_out`) one whose `about` names a reported rival that
+                   condition 3 found ruled out: the record has settled that rival, so a
+                   further test of it is not an open question;
+                 - (with `waive_caveats`) a `caveat`: a general limit of the evidence that
+                   points to no specific different answer.
+                 A pending result, a test the record says is still needed, an ambiguity in
+                 the question, or a specific different answer still holds the stop.
     """
     if out is None:
         return GateResult(False, ["check: no usable reply"])
     failed: list[str] = []
     evidence: dict[str, list[int]] = {}
     ignored: list[str] = []
+    waived: list[str] = []
+    ruled_out: set[str] = set()
 
     if not out.candidate_answer.strip():
         failed.append("answer: no candidate answer")
@@ -154,9 +193,21 @@ def gate(state: State, out: StopCheckOut | None, min_support: int = MIN_SUPPORT)
         evidence[h.id] = [sup, ref]
         if ref <= sup:
             failed.append(f"rivals: {h.id} not ruled out (+{sup} -{ref})")
+        else:
+            ruled_out.add(h.id)
     failed += [f"rivals: untested: {r}" for r in _lines(out.untested_rivals)]
-    failed += [f"open: {r}" for r in _lines(out.open_issues)]
-    return GateResult(not failed, failed, evidence, ignored)
+    for item in out.open_issues:
+        text = item.issue.strip()
+        if not text:
+            continue
+        about = _id(item.about) if item.about.strip() else ""
+        if waive_ruled_out and about in ruled_out:
+            waived.append(f"{about}: {text}")
+        elif waive_caveats and item.kind == "caveat":
+            waived.append(f"caveat: {text}")
+        else:
+            failed.append(f"open: {text}")
+    return GateResult(not failed, failed, evidence, ignored, waived)
 
 
 def comparative_summary(trace: Any, round_i: int) -> str:

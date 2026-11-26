@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def agent() -> SheldonAgent:
-    return make_agent(load_config("configs/sheldon_preview.yaml").agent)
+    return make_agent(load_config("configs/sheldon.yaml").agent)
 
 
 def test_commit_matches_runtime_and_image():
@@ -48,8 +48,8 @@ def test_command_env_and_run_name(monkeypatch):
     assert sh["params"]["candidate_analysis_concurrent"] is True and sh["params"]["probes"] == ["run_shell"]
     assert conf["usd_per_mtok"] == [0.10, 0.01, 0.50] and conf["workdir"] == "/workspace"
     assert "LITELLM_API_KEY" not in json.dumps(env)
-    cfg = load_config("configs/sheldon_preview.yaml")
-    assert cfg.run_name == "preview_sheldon_gpt-6-luna_high_3-rounds_timeout-1h_3-attempts"
+    cfg = load_config("configs/sheldon.yaml")
+    assert cfg.run_name == "mini_sheldon_gpt-6-luna_high_3-rounds_timeout-1h_3-attempts"
 
 
 def _driver_output(tmp_path, *events, stderr=""):
@@ -201,7 +201,7 @@ class _Box:
 
 
 def _attempt(tmp_path, monkeypatch, script):
-    cfg = load_config("configs/sheldon_preview.yaml")
+    cfg = load_config("configs/sheldon.yaml")
     cfg.dataset.root = str(tmp_path / "data")
     src = problem_data_dir(cfg.dataset.name, "hb001", cfg.dataset.root)
     src.mkdir(parents=True)
@@ -254,32 +254,23 @@ def test_adaptation_names_match_the_runtime_registry():
 
 
 def test_adaptations_resolve_into_the_run_name_and_the_sandbox_config():
-    base = load_config("configs/sheldon_preview.yaml")
+    base = load_config("configs/sheldon.yaml")
     assert base.agent.adaptations == [] and "early-stop" not in base.run_name
-    one = load_config("configs/sheldon_preview.yaml", ["agent.adaptations=[early_stop]"])
-    whole = load_config("configs/sheldon_adapted_preview.yaml")
+    one = load_config("configs/sheldon.yaml", ["agent.adaptations=[early_stop]"])
+    whole = load_config("configs/sheldon.yaml", ["agent.adaptations=[all]"])
+    swapped = load_config("configs/sheldon.yaml", ["agent.adaptations=[coordinated_tests, early_stop]"])
     assert one.agent.adaptations == ["early_stop"]
-    assert whole.agent.adaptations == ["early_stop", "shared_analysis_state"]
-    assert whole.run_name == "preview_sheldon_gpt-6-luna_high_3-rounds_early-stop+shared-analysis-state_timeout-1h_3-attempts"
-    assert one.run_name != whole.run_name
-    assert load_config("configs/sheldon_adapted_full.yaml").run_name.startswith("full_sheldon_gpt-6-luna_high_3-rounds_early-stop+shared-analysis-state_")
+    assert whole.agent.adaptations == swapped.agent.adaptations == ["early_stop", "coordinated_tests"]
+    assert one.run_name == "mini_sheldon_gpt-6-luna_high_3-rounds_early-stop_timeout-1h_3-attempts"
+    assert whole.run_name == swapped.run_name == \
+        "mini_sheldon_gpt-6-luna_high_3-rounds_early-stop+coordinated-tests_timeout-1h_3-attempts"
     conf = json.loads(make_agent(whole.agent).env()["BMB_SHELDON_CONFIG"])
-    assert conf["adaptations"] == ["early_stop", "shared_analysis_state"]
+    assert conf["adaptations"] == ["early_stop", "coordinated_tests"]
     assert json.loads(agent().env()["BMB_SHELDON_CONFIG"])["adaptations"] == []
     with pytest.raises(ValueError, match="unknown SHELDON adaptation"):
-        load_config("configs/sheldon_preview.yaml", ["agent.adaptations=[early-stop]"])
+        load_config("configs/sheldon.yaml", ["agent.adaptations=[early-stop]"])
     with pytest.raises(ValueError, match="SHELDON agent only"):
-        load_config("configs/codex_preview.yaml", ["agent.adaptations=[early_stop]"])
-
-
-def test_adapted_configs_differ_from_the_baseline_only_in_adaptations():
-    import yaml  # noqa: PLC0415
-
-    for kind in ("preview", "full"):
-        base = yaml.safe_load((ROOT / f"configs/sheldon_{kind}.yaml").read_text())
-        adapted = yaml.safe_load((ROOT / f"configs/sheldon_adapted_{kind}.yaml").read_text())
-        assert adapted["agent"].pop("adaptations") == ["all"]
-        assert adapted == base
+        load_config("configs/codex.yaml", ["agent.adaptations=[early_stop]"])
 
 
 def test_early_stop_checks_in_the_transcript():
@@ -289,3 +280,6 @@ def test_early_stop_checks_in_the_transcript():
     passed = {"round": 1, "passed": True, "failed": [], "check": {"candidate_answer": "Homo sapiens"}}
     assert _event_line("early_stop.check", held) == "early stop check after round 1: continue (open: BLAST pending)"
     assert _event_line("early_stop.check", passed) == "early stop after round 1: settled on 'Homo sapiens'"
+    late = {"round": 2, "hypothesis": "h7", "after_s": 420}
+    assert _event_line("coordinated_tests.grace", late) == (
+        "grace window: the round's other tests finished 7 min ago; the test of h7 is told the round is waiting on it")

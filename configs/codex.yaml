@@ -1,12 +1,14 @@
-# Codex (unchanged) on the 5-problem BioMysteryBench preview, under the same
-# sandbox, prompt, limits and judge as configs/claude_code_preview.yaml.
+# Codex (unchanged) on BioMysteryBench, under the same sandbox, prompt, limits and
+# judge as configs/claude_code.yaml.
 # The model is reached through the LiteLLM proxy in LITELLM_BASE_URL (.env).
 # The run folder is named from the settings (see auto_run_name in bmbench/config.py).
 n_attempts: 3           # attempts per problem
 concurrency: 2
 
 dataset:
-  name: preview
+  name: mini            # preview (5 problems) | mini (10) | full (90); see README, Datasets
+  problem_ids: null     # null = every problem in the dataset
+  human_solvable: null  # or "yes" / "no"
   delete_after_problem: true
 
 agent:

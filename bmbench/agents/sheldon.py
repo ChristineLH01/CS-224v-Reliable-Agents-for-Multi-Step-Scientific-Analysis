@@ -39,7 +39,7 @@ TIMEOUT_EXIT_CODES = (124, 137)
 #: SHELDON's stage events worth a line in the transcript and the trajectory
 STAGE_EVENTS = ("plan", "merge.done", "explore.done", "select.done", "candidate_analysis.revision",
                 "candidate_analysis.done", "comparative_analysis.done", "exploit.done", "round.done",
-                "early_stop.check", "finalize", "budget.stop", "error")
+                "early_stop.check", "coordinated_tests.grace", "finalize", "budget.stop", "error")
 
 
 class SheldonAgent(Agent):
@@ -183,8 +183,9 @@ class SheldonAgent(Agent):
         start = next((s.info.get("start") for s in segments if s.info.get("start")), None) or {}
         extra.update(mode=start.get("mode"), sheldon_commit=start.get("sheldon_commit"),
                      adaptations=start.get("adaptations") or [])
-        if "early_stop" in info:
-            extra["early_stop"] = info["early_stop"]
+        for name in ("early_stop", "coordinated_tests"):  # what each adaptation did
+            if name in info:
+                extra[name] = info[name]
         found = traces(session_root)
         if found:
             extra.update(Recorded(found[0]).command_stats())
@@ -479,6 +480,9 @@ def _event_line(kind: str, e: dict[str, Any]) -> str:
             return f"early stop after round {e.get('round')}: settled on {answer!r}"
         return (f"early stop check after round {e.get('round')}: continue ("
                 + "; ".join(str(f) for f in e.get("failed") or [])[:400] + ")")
+    if kind == "coordinated_tests.grace":
+        return (f"grace window: the round's other tests finished {round(float(e.get('after_s') or 0) / 60)} min ago; "
+                f"the test of {e.get('hypothesis')} is told the round is waiting on it")
     if kind == "finalize":
         return f"finalize: answer {str(e.get('answer'))[:200]!r} (from {e.get('source')})"
     if kind == "merge.done":

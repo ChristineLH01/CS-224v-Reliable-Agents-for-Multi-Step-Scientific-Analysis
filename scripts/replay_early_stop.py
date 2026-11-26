@@ -4,8 +4,9 @@
 
 For every attempt, the belief state at the end of rounds 1 and 2 is rebuilt from the
 attempt's trace, and the runtime's own check (bmb_sheldon.adapted.early_stop: the same
-prompt, model call and gate a live run makes) is run on it. Where the gate passes, the
-attempt would have stopped there: its candidate answer is graded by the run's judge.
+prompt, model call and gate a live run makes) is run on it. Each gate in GATES is applied
+to the same reply, so gates are compared on equal terms. Where a gate passes, the attempt
+would have stopped there: its candidate answer is graded by the run's judge.
 
 Rebuilding a round's state from the final snapshot is exact when no hypothesis was tested
 in two rounds and no later round re-filed an earlier observation (which would rewrite its
@@ -46,6 +47,19 @@ from bmb_sheldon.adapted import early_stop  # noqa: E402
 from bmbench.config import GraderConfig, load_dotenv, resolve  # noqa: E402
 from bmbench.dataset import load_problems  # noqa: E402
 from bmbench.grader import ANSWER_SCHEMA, judge, render  # noqa: E402
+
+
+#: the gates applied to each model reply, by name: the runtime's gate with these arguments
+GATES: dict[str, dict[str, Any]] = {
+    "revision 2": {"waive_ruled_out": False, "waive_caveats": False},
+    "revision 3": {"waive_ruled_out": True, "waive_caveats": False},
+    "revision 4": {"waive_ruled_out": True, "waive_caveats": True},
+}
+GATE_NOTES = {
+    "revision 2": "every open issue holds the stop",
+    "revision 3": "an open issue about one rival the record rules out does not",
+    "revision 4": "as revision 3, and a caveat does not either",
+}
 
 
 def read_events(path: Path) -> list[dict[str, Any]]:
@@ -163,20 +177,27 @@ async def main() -> int:
 
     sem = asyncio.Semaphore(a.concurrency)
 
+    def gated(rec: dict[str, Any], state: State) -> dict[str, Any]:
+        """Every gate in GATES applied to the same model reply."""
+        if rec.get("check") is None:  # no usable reply: no gate passes
+            return {name: {k: rec.get(k) for k in ("passed", "failed", "evidence")} for name in GATES}
+        out = early_stop.StopCheckOut(**rec["check"])
+        return {name: early_stop.gate(state, out, **kw).to_dict() for name, kw in GATES.items()}
+
     async def one(at: dict[str, Any], r: int) -> None:
         path = out_dir / "checks" / f"{at['problem']}_a{at['attempt']}_r{r}.json"
-        if path.is_file():  # the model's reply is reused; the gate is applied again, as it stands now
+        state = state_at(at["final"], at["events"], r)
+        if path.is_file():  # the model's reply is reused; the gates are applied again, as they stand now
             rec = json.loads(path.read_text(encoding="utf-8"))
-            if rec.get("check") is not None:
-                state = state_at(at["final"], at["events"], r)
-                rec.update(early_stop.gate(state, early_stop.StopCheckOut(**rec["check"])).to_dict())
-            at.setdefault("checks", {})[r] = rec
-            return
-        async with sem:
-            rec = await run_check(llm, at["question"], at["events"], state_at(at["final"], at["events"], r), r)
-        path.write_text(json.dumps(rec, indent=2, ensure_ascii=False), encoding="utf-8")
+        else:
+            async with sem:
+                rec = await run_check(llm, at["question"], at["events"], state, r)  # the check only reads it
+            path.write_text(json.dumps(rec, indent=2, ensure_ascii=False), encoding="utf-8")
+        rec["gates"] = gated(rec, state)
         at.setdefault("checks", {})[r] = rec
-        print(f"{at['problem']} a{at['attempt']} r{r}: {'PASS' if rec.get('passed') else 'continue'}", flush=True)
+        print(f"{at['problem']} a{at['attempt']} r{r}: "
+              + ", ".join(f"{name} {'PASS' if g['passed'] else 'continue'}" for name, g in rec["gates"].items()),
+              flush=True)
 
     # A live run checks after round r only when round r + 1 would open: r < max_rounds,
     # and the run was not out of budget (the baseline opened round r + 1).
@@ -186,84 +207,104 @@ async def main() -> int:
 
     jsem = asyncio.Semaphore(a.judge_concurrency)
 
-    async def grade_stop(at: dict[str, Any]) -> None:
-        stops = [r for r in sorted(at.get("checks", {})) if at["checks"][r].get("passed")]
-        at["stop_round"] = stops[0] if stops else None
-        if at["stop_round"] is None:
-            return
-        rec = at["checks"][at["stop_round"]]
-        at["candidate"] = (rec.get("check") or {}).get("candidate_answer", "")
-        path = out_dir / "checks" / f"{at['problem']}_a{at['attempt']}_grade.json"
+    async def grade_at(at: dict[str, Any], r: int) -> bool | None:
+        """The judge's verdict on the check's candidate after round r (cached per round)."""
+        candidate = (at["checks"][r].get("check") or {}).get("candidate_answer", "")
+        path = out_dir / "checks" / f"{at['problem']}_a{at['attempt']}_r{r}_grade.json"
         if path.is_file():
             g = json.loads(path.read_text(encoding="utf-8"))
         elif a.no_grade:
-            return
+            return None
         else:
             pr = problems[at["problem"]]
             prompt = render(resolve("prompts/grade_answer.md").read_text(encoding="utf-8"), question=pr.question,
-                            rubric=pr.answer_rubric, answer=at["candidate"], final_message="")
+                            rubric=pr.answer_rubric, answer=candidate, final_message="")
             async with jsem:
                 res = await judge(prompt, ANSWER_SCHEMA, grader)
-            g = {"answer": at["candidate"], **res["verdict"], "judge": grader.model, "cost_usd": res["cost_usd"]}
+            g = {"answer": candidate, **res["verdict"], "judge": grader.model, "cost_usd": res["cost_usd"]}
             path.write_text(json.dumps(g, indent=2, ensure_ascii=False), encoding="utf-8")
-        at["candidate_correct"] = bool(g.get("correct"))
+        return bool(g.get("correct"))
 
-    await asyncio.gather(*(grade_stop(at) for at in attempts))
+    def stop_round(at: dict[str, Any], name: str) -> int | None:
+        return next((r for r in sorted(at.get("checks", {})) if at["checks"][r]["gates"][name].get("passed")), None)
 
-    rows, saved_total = [], 0.0
-    for at in attempts:
-        r = at.get("stop_round")
-        saved = (max(at["done_t"].values()) - at["done_t"][r]) / 60 if r else 0.0
-        saved_total += saved
-        score = at.get("candidate_correct") if r else at["baseline_correct"]
-        rows.append({k: at.get(k) for k in ("problem", "attempt", "baseline_correct", "baseline_answer",
-                                            "stop_round", "candidate", "candidate_correct", "wall_min",
-                                            "timed_out", "exactness")}
-                    | {"replay_correct": score, "minutes_saved": round(saved, 1),
-                       "checks": {str(k): {kk: v.get(kk) for kk in ("passed", "failed", "evidence", "ignored", "check")}
-                                  for k, v in sorted(at.get("checks", {}).items())}})
+    to_grade = sorted({(i, r) for i, at in enumerate(attempts) for name in GATES
+                       if (r := stop_round(at, name)) is not None})
+    verdicts = dict(zip(to_grade, await asyncio.gather(*(grade_at(attempts[i], r) for i, r in to_grade))))
+
+    results = {}
+    for name in GATES:
+        rows = []
+        for i, at in enumerate(attempts):
+            r = stop_round(at, name)
+            saved = (max(at["done_t"].values()) - at["done_t"][r]) / 60 if r else 0.0
+            candidate = (at["checks"][r].get("check") or {}).get("candidate_answer", "") if r else None
+            correct = verdicts.get((i, r)) if r else None
+            rows.append({k: at.get(k) for k in ("problem", "attempt", "baseline_correct", "baseline_answer",
+                                                "wall_min", "timed_out", "exactness")}
+                        | {"stop_round": r, "candidate": candidate, "candidate_correct": correct,
+                           "replay_correct": correct if r else at["baseline_correct"], "minutes_saved": round(saved, 1),
+                           "checks": {str(k): {"passed": v["gates"][name].get("passed"),
+                                               "failed": v["gates"][name].get("failed"),
+                                               "waived": v["gates"][name].get("waived"),
+                                               "evidence": v["gates"][name].get("evidence"),
+                                               "ignored": v["gates"][name].get("ignored"), "check": v.get("check")}
+                                      for k, v in sorted(at.get("checks", {}).items())}})
+        results[name] = {"summary": summarize(rows, max_rounds), "attempts": rows}
+
+    (out_dir / "replay.json").write_text(json.dumps({"gates": {n: GATES[n] for n in GATES}, **results}, indent=2,
+                                                    ensure_ascii=False), encoding="utf-8")
+    (out_dir / "report.md").write_text(report(run_dir.name, results), encoding="utf-8")
+    print(json.dumps({name: res["summary"] for name, res in results.items()}, indent=2))
+    return 0
+
+
+def summarize(rows: list[dict[str, Any]], max_rounds: int) -> dict[str, Any]:
     n = len(rows)
     base = sum(bool(x["baseline_correct"]) for x in rows)
     replay = sum(bool(x["replay_correct"]) for x in rows)
     flips = [x for x in rows if x["stop_round"] and x["replay_correct"] != x["baseline_correct"]]
     wall = sum(x["wall_min"] for x in rows)
-    summary = {"attempts": n, "baseline_correct": base, "replay_correct": replay,
-               "passes_bar": replay >= base and all(x["candidate_correct"] is not None for x in rows if x["stop_round"]),
-               "stopped": {str(r): sum(1 for x in rows if x["stop_round"] == r) for r in range(1, max_rounds)},
-               "flips": [f"{x['problem']} a{x['attempt']}: "
-                         f"{'right->wrong' if x['baseline_correct'] else 'wrong->right'}" for x in flips],
-               "minutes_saved": round(saved_total, 1), "mean_wall_min": round(wall / n, 1),
-               "mean_wall_min_after": round((wall - saved_total) / n, 1),
-               "timeouts": sum(x["timed_out"] for x in rows),
-               "timeouts_after": sum(x["timed_out"] and not x["stop_round"] for x in rows),
-               "inexact_rebuilds": [f"{x['problem']} a{x['attempt']}" for x in rows if x["exactness"]]}
-    (out_dir / "replay.json").write_text(json.dumps({"summary": summary, "attempts": rows}, indent=2,
-                                                    ensure_ascii=False), encoding="utf-8")
-    (out_dir / "report.md").write_text(report(run_dir.name, summary, rows), encoding="utf-8")
-    print(json.dumps(summary, indent=2))
-    return 0
+    saved = sum(x["minutes_saved"] for x in rows)
+    return {"attempts": n, "baseline_correct": base, "replay_correct": replay,
+            "passes_bar": replay >= base and all(x["candidate_correct"] is not None for x in rows if x["stop_round"]),
+            "stopped": {str(r): sum(1 for x in rows if x["stop_round"] == r) for r in range(1, max_rounds)},
+            "flips": [f"{x['problem']} a{x['attempt']}: "
+                      f"{'right->wrong' if x['baseline_correct'] else 'wrong->right'}" for x in flips],
+            "minutes_saved": round(saved, 1), "mean_wall_min": round(wall / n, 1),
+            "mean_wall_min_after": round((wall - saved) / n, 1),
+            "timeouts": sum(x["timed_out"] for x in rows),
+            "timeouts_after": sum(x["timed_out"] and not x["stop_round"] for x in rows),
+            "inexact_rebuilds": [f"{x['problem']} a{x['attempt']}" for x in rows if x["exactness"]]}
 
 
-def report(run_name: str, s: dict[str, Any], rows: list[dict[str, Any]]) -> str:
+def report(run_name: str, results: dict[str, dict[str, Any]]) -> str:
     lines = [f"# Early-stop replay on `{run_name}`", "",
-             f"- Accuracy: baseline {s['baseline_correct']}/{s['attempts']}, with early stop "
-             f"{s['replay_correct']}/{s['attempts']} ({'passes' if s['passes_bar'] else 'FAILS'} the bar: "
-             "accuracy must not decrease)",
-             f"- Stopped after round 1: {s['stopped'].get('1', 0)}; after round 2: {s['stopped'].get('2', 0)}",
-             f"- Flips: {', '.join(s['flips']) or 'none'}",
-             f"- Time: {s['minutes_saved']} min saved; mean {s['mean_wall_min']} -> {s['mean_wall_min_after']} min "
-             f"per attempt; timeouts {s['timeouts']} -> {s['timeouts_after']}",
-             f"- Rebuilds that may not be exact: {', '.join(s['inexact_rebuilds']) or 'none'}", "",
-             "| attempt | baseline | stop | candidate | replay | saved | why it continued (first check) |",
-             "|---|---|---|---|---|---|---|"]
-    for x in rows:
-        first = next(iter(x["checks"].values()), {})
-        why = "; ".join(first.get("failed") or [])[:220] if not x["stop_round"] else ""
-        lines.append(f"| {x['problem']} a{x['attempt']} | {'✓' if x['baseline_correct'] else '✗'} "
-                     f"{str(x['baseline_answer'] or '')[:30]} | {x['stop_round'] or '-'} | "
-                     f"{str(x['candidate'] or '')[:40]} | {'✓' if x['replay_correct'] else '✗'} | "
-                     f"{x['minutes_saved']} | {why.replace('|', '/')} |")
-    return "\n".join(lines) + "\n"
+             "Every gate is applied to the same model replies, so the gates differ only by their rules.", ""]
+    for name, res in results.items():
+        s, rows = res["summary"], res["attempts"]
+        lines += [f"## {name} ({GATE_NOTES[name]})", "",
+                  f"- Accuracy: baseline {s['baseline_correct']}/{s['attempts']}, with early stop "
+                  f"{s['replay_correct']}/{s['attempts']} ({'passes' if s['passes_bar'] else 'FAILS'} the bar: "
+                  "accuracy must not decrease)",
+                  f"- Stopped after round 1: {s['stopped'].get('1', 0)}; after round 2: {s['stopped'].get('2', 0)}",
+                  f"- Flips: {', '.join(s['flips']) or 'none'}",
+                  f"- Time: {s['minutes_saved']} min saved; mean {s['mean_wall_min']} -> {s['mean_wall_min_after']} "
+                  f"min per attempt; timeouts {s['timeouts']} -> {s['timeouts_after']}",
+                  f"- Rebuilds that may not be exact: {', '.join(s['inexact_rebuilds']) or 'none'}", "",
+                  "| attempt | baseline | stop | candidate | replay | saved | per check: why it continued, "
+                  "or what was waived |",
+                  "|---|---|---|---|---|---|---|"]
+        for x in rows:
+            why = " ‖ ".join(f"r{k}: " + ("; ".join(c.get("failed") or []) or "pass")
+                             + (f" (waived: {'; '.join(c['waived'])})" if c.get("waived") else "")
+                             for k, c in x["checks"].items())
+            lines.append(f"| {x['problem']} a{x['attempt']} | {'✓' if x['baseline_correct'] else '✗'} "
+                         f"{str(x['baseline_answer'] or '')[:30]} | {x['stop_round'] or '-'} | "
+                         f"{str(x['candidate'] or '')[:40]} | {'✓' if x['replay_correct'] else '✗'} | "
+                         f"{x['minutes_saved']} | {why[:400].replace('|', '/')} |")
+        lines.append("")
+    return "\n".join(lines)
 
 
 if __name__ == "__main__":

@@ -20,7 +20,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 #: bmbench's changes to SHELDON, in the order they were added; `all` means these. The
 #: same names as bmb_sheldon.adapted.ADAPTATIONS (the runtime's registry; a test keeps
 #: the two equal).
-SHELDON_ADAPTATIONS = ("early_stop", "shared_analysis_state")
+SHELDON_ADAPTATIONS = ("early_stop", "coordinated_tests")
 
 #: Auth variables forwarded (by name, never by value on a command line) into the sandbox.
 SECRET_ENV = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY")
@@ -31,7 +31,7 @@ LITELLM_URL_ENV, LITELLM_KEY_ENV = "LITELLM_BASE_URL", "LITELLM_API_KEY"
 
 @dataclass
 class DatasetConfig:
-    name: str = "preview"  # preview | full
+    name: str = "preview"  # preview | mini | full (bmbench.dataset.DATASETS)
     root: str = "data"  # data/<name>/{meta,problems}
     problem_ids: list[str] | None = None  # None = every problem in problems.csv
     human_solvable: str | None = None  # "yes" | "no" | None (both)
@@ -67,7 +67,7 @@ class AgentConfig:
     # closing turn; it is scored incorrect and counted as out of memory.)
     # SHELDON only: its own Config fields (method, engine, max_rounds, max_calls, max_usd,
     # max_tokens, trace_prompts, params, ...), passed through unchanged; see
-    # configs/sheldon_preview.yaml. `model` and `effort` come from above.
+    # configs/sheldon.yaml. `model` and `effort` come from above.
     sheldon: dict[str, Any] = field(default_factory=dict)
     # SHELDON only: bmbench's changes to it, by name (SHELDON_ADAPTATIONS), or [all] for
     # every one. Empty: baseline SHELDON. Resolved to the explicit list when the config is
@@ -141,7 +141,7 @@ class RunConfig:
 
 def auto_run_name(cfg: RunConfig) -> str:
     """<dataset>_<agent>_<model>_<effort>_timeout-<limit>_<n>-attempts, e.g.
-    preview_claude-code_opus-5-5_high_timeout-1h_3-attempts: a change to any of these
+    mini_claude-code_opus-5-5_high_timeout-1h_3-attempts: a change to any of these
     settings starts a new run folder instead of mixing into an old one. SHELDON adds its
     round budget and any adaptations: ..._3-rounds_early-stop_timeout-1h_3-attempts."""
     a, t = cfg.agent, cfg.sandbox.timeout_s

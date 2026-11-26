@@ -5,7 +5,8 @@ script drives it through one real round on a BioMysteryBench-shaped task: plan,
 explore (two hypotheses), a candidate analysis per hypothesis that runs one real
 `run_shell` command in the workspace, comparative analysis, exploit, then a second
 round with nothing new (the loop stops on its own rule), and finalize. With the
-`early_stop` adaptation on, its check runs after round 1 and does not pass.
+`early_stop` adaptation on, its check runs after round 1 and does not pass; with
+`coordinated_tests` on, each test's command runs in its own folder.
 """
 
 from __future__ import annotations

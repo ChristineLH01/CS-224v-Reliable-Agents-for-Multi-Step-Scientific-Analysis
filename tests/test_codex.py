@@ -117,7 +117,7 @@ def test_codex_session_usage_takes_each_sessions_total(tmp_path):
 
 
 def test_codex_config_loads():
-    cfg = load_config("configs/codex_preview.yaml")
+    cfg = load_config("configs/codex.yaml")
     agent = make_agent(cfg.agent)
     assert isinstance(agent, CodexAgent) and cfg.agent.model == "gpt-6.1-sol" and cfg.agent.effort == "high"
     assert cfg.sandbox.timeout_s == 3600 and cfg.n_attempts == 3 and cfg.grader.model == "claude-opus-5-5"
