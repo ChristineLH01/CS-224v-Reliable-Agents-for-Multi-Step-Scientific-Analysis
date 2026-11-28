@@ -197,6 +197,37 @@ def test_reasoning_items_replayed_on_the_next_turn():
     assert "ENC" not in json.dumps(convo.messages)
 
 
+def test_a_call_on_another_model_drops_foreign_reasoning_and_is_priced_at_its_rate():
+    """A call that names a model goes to it. A conversation that moves from one model to
+    another replays the earlier replies without their encrypted reasoning, and each reply
+    is priced at its own model's rate."""
+    sol = [2.0, 0.10, 10.0]
+    client = FakeClient(response([REASONING, CALL]), response([MESSAGE], text="done"),
+                        response([MESSAGE], text="next"), response([MESSAGE], text="plain"))
+    llm = ResponsesLLM(base_url="http://x/v1", api_key="k", usd_per_mtok=PRICES, client=client,
+                       model="gpt-6-luna", effort="high", cache=DiskCache(enabled=False),
+                       usd_per_mtok_by_model={"gpt-6.1-sol": sol})
+    tool = {"name": "run_shell", "description": "shell",
+            "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}}}
+
+    async def execute(name, args):
+        return "ran"
+
+    first = asyncio.run(llm.converse("look", tools=[tool], execute=execute, max_iterations=3, model="gpt-6.1-sol",
+                                     tag="session.explore"))
+    assert [c["model"] for c in client.calls] == ["gpt-6.1-sol", "gpt-6.1-sol"]
+    assert REASONING in client.calls[1]["input"]  # same model: reasoning replayed
+    assert first.usage.cost_usd == pytest.approx(2 * (90 * 2.0 + 10 * 0.10 + 20 * 10.0) / 1e6)
+    asyncio.run(llm.converse("test", tools=[tool], execute=execute, history=first.messages, max_iterations=1,
+                             tag="session.comparative_analysis"))
+    third = client.calls[2]
+    assert third["model"] == "gpt-6-luna"
+    assert REASONING not in third["input"] and CALL in third["input"]  # sol's reasoning not sent to luna
+    plain = asyncio.run(llm.complete("hi", tag="candidate_analysis.h1.1"))
+    assert client.calls[3]["model"] == "gpt-6-luna"
+    assert plain.usage.cost_usd == pytest.approx((90 * 0.10 + 10 * 0.01 + 20 * 0.50) / 1e6)
+
+
 def test_stream_errors_carry_a_status_for_sheldons_retries():
     b = backend(FakeClient([SimpleNamespace(type="error", code="rate_limit_exceeded", message="slow down")]))
     with pytest.raises(ResponsesStreamError) as e:
@@ -206,6 +237,57 @@ def test_stream_errors_carry_a_status_for_sheldons_retries():
     with pytest.raises(ResponsesStreamError) as e:
         asyncio.run(b.call({"model": "m", "max_tokens": 10, "messages": [{"role": "user", "content": "x"}]}, None))
     assert e.value.status_code == 502
+
+
+class TransportError(Exception):
+    """Stands in for httpx's (vendored as httpx2 in the sandbox; absent on the host)."""
+
+
+class RemoteProtocolError(TransportError):
+    pass
+
+
+class BrokenStream(FakeStream):
+    """A stream whose connection drops after the first event."""
+
+    async def __anext__(self):
+        if self.events:
+            return self.events.pop(0)
+        raise RemoteProtocolError("peer closed connection without sending complete message body")
+
+
+class BreakingClient(FakeClient):
+    """The first `create` returns a stream that breaks off; later ones replay as usual."""
+
+    def __init__(self, *scripted):
+        super().__init__(*scripted)
+        self.broke = False
+
+    async def create(self, **params):
+        if not self.broke:
+            self.broke = True
+            self.calls.append(params)
+            return BrokenStream([SimpleNamespace(type="response.created")])
+        return await super().create(**params)
+
+
+def test_a_stream_that_breaks_off_is_a_502_and_sheldon_retries_the_call(monkeypatch):
+    """A dropped connection mid-reply (httpx's RemoteProtocolError) is a 502, not a fatal
+    unknown error: SHELDON's own retry waits and sends the call again."""
+    b = backend(BreakingClient())
+    with pytest.raises(ResponsesStreamError) as e:
+        asyncio.run(b.call({"model": "m", "max_tokens": 10, "messages": [{"role": "user", "content": "x"}]}, None))
+    assert e.value.status_code == 502 and "broke off" in str(e.value)
+    from bmb_sheldon.transport import broken_stream  # noqa: PLC0415
+
+    assert broken_stream(type("ReadError", (TransportError,), {})("x"))  # any of httpx's transport faults
+    assert not broken_stream(ValueError("a bad request"))
+    monkeypatch.setenv("SHELDON_RETRY_BASE", "0")
+    client = BreakingClient(response([MESSAGE], text="done"))
+    llm = ResponsesLLM(base_url="http://x/v1", api_key="k", usd_per_mtok=PRICES, client=client,
+                       model="gpt-6-luna", effort="high", cache=DiskCache(enabled=False))
+    out = asyncio.run(llm.complete("hi", tag="session.explore"))
+    assert out.text == "done" and len(client.calls) == 2  # the broken call, then the retry
 
 
 def test_strict_schema_rejection_retries_without_strict():
@@ -293,7 +375,7 @@ from sheldon.methods.sheldon.schemas import SUBMIT_SCHEMAS, ObservationDraft, Ve
 from sheldon.methods.sheldon.state import State  # noqa: E402
 
 from bmb_sheldon import selftest as selftest_script  # noqa: E402
-from bmb_sheldon.adapted import ADAPTATIONS, METHOD, early_stop, resolve  # noqa: E402
+from bmb_sheldon.adapted import ADAPTATIONS, ALL, METHOD, early_stop, resolve  # noqa: E402
 from bmb_sheldon.adapted.early_stop import StopCheckOut, gate  # noqa: E402
 from bmb_sheldon.adapted.method import AdaptedSheldon, loop_without_adaptations  # noqa: E402
 
@@ -306,7 +388,8 @@ def test_adapted_loop_is_sheldons_own_loop_plus_marked_blocks():
 
 def test_adaptation_names_resolve_to_an_explicit_ordered_list():
     assert resolve(None) == resolve([]) == []
-    assert resolve(["all"]) == resolve("all") == list(ADAPTATIONS)
+    assert resolve(["all"]) == resolve("all") == list(ALL) == list(ADAPTATIONS) == \
+        ["early_stop", "coordinated_tests", "routed_calls", "plan_keeps_question"]
     assert resolve(["early_stop", "early_stop", " "]) == ["early_stop"]
     with pytest.raises(ValueError, match="unknown SHELDON adaptation"):
         resolve(["early-stop"])
@@ -317,7 +400,7 @@ def test_config_picks_the_adapted_method_only_when_something_is_on(tmp_path):
     cfg = driver.build_config(base, tmp_path / "task.json", 60)
     assert cfg.method == "sheldon" and "adaptations" not in cfg.params
     cfg = driver.build_config({**base, "adaptations": ["all"]}, tmp_path / "task.json", 60)
-    assert cfg.method == METHOD and cfg.params["adaptations"] == ["early_stop", "coordinated_tests"]
+    assert cfg.method == METHOD and cfg.params["adaptations"] == list(ADAPTATIONS)
     with pytest.raises(ValueError, match="method: sheldon"):
         driver.build_config({"sheldon": {"method": "direct"}, "adaptations": ["early_stop"]}, tmp_path / "t", 60)
 
@@ -754,3 +837,117 @@ def test_selftest_checks_coordinated_tests_when_on(monkeypatch):
     checks = json.loads(out.getvalue().splitlines()[-1])["checks"]
     for name in ("tests ran in their own folders", "tests briefed", "results show retrieval ids"):
         assert checks[name] is True
+
+
+# -- routed_calls ---------------------------------------------------------------------------
+
+from bmb_sheldon.adapted import routed_calls as rc  # noqa: E402
+
+
+class RecordingLLM:
+    """Stands in for the run's LLM: records each call's tag and model."""
+
+    def __init__(self):
+        self.calls: list[tuple[str, str | None]] = []
+        self.model = "gpt-6-luna"
+
+    async def complete(self, prompt, **kw):
+        self.calls.append((kw.get("tag", ""), kw.get("model")))
+        return "ok"
+
+    async def converse(self, prompt, **kw):
+        self.calls.append((kw.get("tag", ""), kw.get("model")))
+        return "ok"
+
+
+class RoundTrace:
+    def __init__(self):
+        self.events: list[dict] = []
+
+    def log(self, kind, **fields):
+        self.events.append({"kind": kind, **fields})
+
+    def of_kind(self, kind):
+        return [e for e in self.events if e["kind"] == kind]
+
+
+def test_routed_calls_send_round_1_explore_and_finalize_by_default():
+    inner, trace = RecordingLLM(), RoundTrace()
+    router = rc.Router(trace)
+    llm = rc.RoutedLLM(inner, router)
+
+    async def round_of_calls():
+        await llm.converse("p", tools=[], tag="session.explore")
+        await llm.complete("p", tag="session.explore.retry")  # a dotted child of explore
+        await llm.converse("p", tools=[], tag="session.exploration")  # not explore
+        await llm.converse("p", tools=[], tag="candidate_analysis.h1.1")
+        await llm.complete("p", tag="early_stop")
+        await llm.complete("p", tag="session.explore", model="gpt-6-luna")  # a call that names a model keeps it
+
+    asyncio.run(round_of_calls())
+    trace.log("round.done", round=1)
+    asyncio.run(llm.converse("p", tools=[], tag="session.explore"))  # round 2
+    asyncio.run(llm.converse("p", tools=[], tag="finalize"))
+    assert inner.calls == [("session.explore", "gpt-6.1-sol"), ("session.explore.retry", "gpt-6.1-sol"),
+                           ("session.exploration", None), ("candidate_analysis.h1.1", None), ("early_stop", None),
+                           ("session.explore", "gpt-6-luna"), ("session.explore", None), ("finalize", "gpt-6.1-sol")]
+    assert router.summary()["calls"] == {"r1 session.explore": 1, "r1 session.explore.retry": 1, "r2 finalize": 1}
+    assert [e["round"] for e in trace.of_kind(rc.EVENT)] == [1, 1, 2]
+    assert inner.model == llm.model  # everything else passes through
+
+
+def test_routed_calls_params_choose_the_model_rounds_and_finalize():
+    params = {"routed_model": "gpt-x", "routed_explore_rounds": [1, 2], "routed_finalize": True}
+    router = rc.Router.from_params(RoundTrace(), lambda k, d=None: params.get(k, d))
+    assert router.target("explore") == ("gpt-x", 1) and router.target("finalize") == ("gpt-x", 1)
+    router.trace.log("round.done", round=1)
+    router.trace.log("round.done", round=2)
+    assert router.target("session.explore") is None and router.target("finalize") == ("gpt-x", 3)
+    default = rc.Router.from_params(RoundTrace(), lambda k, d=None: d)
+    assert (default.model, default.explore_rounds, default.finalize) == ("gpt-6.1-sol", (1,), True)
+    off = rc.Router.from_params(RoundTrace(), lambda k, d=None: {"routed_finalize": False}.get(k, d))
+    assert off.target("finalize") is None
+
+
+def test_routed_calls_in_a_whole_run_reach_round_1_explore_and_finalize(monkeypatch):
+    result, events, start = run_scripted(monkeypatch, ["routed_calls"], settle=False)
+    assert not result["error"] and result["answer"] == "<answer>selftest-answer</answer>"
+    assert start["adaptations"] == ["routed_calls"]
+    routed = [e for e in events if e["kind"] == rc.EVENT]
+    explore = [e for e in routed if e["tag"].startswith("session.explore")]
+    assert explore and all(e["round"] == 1 for e in explore)
+    assert [e["tag"] for e in routed if not e["tag"].startswith("session.explore")] == ["finalize"]
+    calls = result["routed_calls"]["calls"]
+    assert sum(calls.values()) == len(routed) and any(k.endswith(" finalize") for k in calls)
+    assert result["routed_calls"]["model"] == "gpt-6.1-sol"
+    # (SHELDON's FakeLLM answers under its own model name whatever a call asks for; that a
+    # named model reaches the request is test_a_call_on_another_model_drops_foreign_reasoning...)
+
+
+def test_selftest_checks_routing_when_it_is_on(monkeypatch):
+    for var in ("SHELDON_RUNS", "SHELDON_DATA", "SHELDON_CACHE"):
+        monkeypatch.setenv(var, os.environ.get(var, ""))
+    conf = {"sheldon": {"model": "gpt-6-luna", "effort": "high", "max_rounds": 3, "max_calls": None,
+                        "max_usd": None, "params": {"mode": "session", "rounds": 3, "n_initial": 3, "select_k": 3,
+                                                    "probes": ["run_shell"]}},
+            "adaptations": ["all", "routed_calls"]}
+    out = io.StringIO()
+    assert driver.selftest(conf, out)
+    checks = json.loads(out.getvalue().splitlines()[-1])["checks"]
+    assert checks["round-1 explore routed"] is True and checks["nothing else routed"] is True
+    wider = {**conf, "sheldon": {**conf["sheldon"], "params": {**conf["sheldon"]["params"],
+                                                               "routed_explore_rounds": [1, 2],
+                                                               "routed_finalize": True}}}
+    out = io.StringIO()
+    assert driver.selftest(wider, out)  # routing more calls on purpose is not "something else routed"
+    lines = [json.loads(x) for x in out.getvalue().splitlines()]
+    assert "r1 finalize" in lines[1]["routed_calls"]["calls"] or any(
+        k.endswith(" finalize") for k in lines[1]["routed_calls"]["calls"])
+
+
+def test_ping_names_the_routed_model_only_when_routing_is_on():
+    assert driver.routed_model({"adaptations": ["early_stop", "coordinated_tests"]}) is None
+    assert driver.routed_model({"adaptations": ["all"]}) == rc.DEFAULT_MODEL
+    assert driver.routed_model({"adaptations": ["routed_calls"]}) == rc.DEFAULT_MODEL
+    assert driver.routed_model({"adaptations": ["routed_calls"],
+                                "sheldon": {"params": {"routed_model": "gpt-x"}}}) == "gpt-x"

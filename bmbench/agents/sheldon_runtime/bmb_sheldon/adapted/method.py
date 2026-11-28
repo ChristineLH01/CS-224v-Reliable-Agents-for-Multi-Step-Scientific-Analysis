@@ -6,7 +6,8 @@ nothing unless the change is on. tests/test_sheldon_runtime.py takes the marked 
 out and checks that what is left is the installed SHELDON's `Sheldon.run`, so an upgrade
 cannot silently diverge from this copy. `coordinated_tests` works around the loop instead:
 it wraps the run's context and SHELDON's test stage for the run (`run`). Every other stage,
-prompt and state rule is SHELDON's.
+prompt and state rule is SHELDON's. `routed_calls` too wraps only the run's LLM (`run`),
+so the loop has no block of its own for it.
 """
 
 from __future__ import annotations
@@ -18,7 +19,8 @@ from sheldon.methods.sheldon import candidate_analysis, resume, stages
 from sheldon.methods.sheldon.loop import Sheldon, finalize, round_staged
 from sheldon.methods.sheldon.run import Run
 
-from bmb_sheldon.adapted import ADAPTATIONS, METHOD, coordinated_tests, early_stop, resolve
+from bmb_sheldon.adapted import (ADAPTATIONS, METHOD, coordinated_tests, early_stop, plan_keeps_question, resolve,
+                                 routed_calls)
 
 
 @methods.register(METHOD)
@@ -34,9 +36,11 @@ class AdaptedSheldon(Sheldon):
         return name in self.adaptations()
 
     async def run(self, task: Task, ctx: RunContext) -> Prediction:
-        coordinator = None
+        coordinator = router = None
         if self.on(coordinated_tests.NAME):
             ctx, coordinator = coordinated_tests.install(ctx)
+        if self.on(routed_calls.NAME):
+            ctx, router = routed_calls.install(ctx, self.param)
         try:
             pred = await self._loop(task, ctx)
         finally:
@@ -46,6 +50,12 @@ class AdaptedSheldon(Sheldon):
         pred.extra = {**(pred.extra or {}), "adaptations": self.adaptations(), "early_stop": checks}
         if coordinator is not None:
             pred.extra[coordinated_tests.NAME] = coordinator.summary()
+        if router is not None:
+            pred.extra[routed_calls.NAME] = router.summary()
+        if self.on(plan_keeps_question.NAME):
+            pred.extra[plan_keeps_question.NAME] = [
+                {k: v for k, v in e.items() if k in ("action", "missing")}
+                for e in ctx.trace.of_kind(plan_keeps_question.EVENT)]
         return pred
 
     async def settled(self, run: Run) -> bool:
@@ -66,6 +76,10 @@ class AdaptedSheldon(Sheldon):
             done = resume.apply(run)
             if not done:
                 usage += await stages.plan(run)
+                # >>> adaptation: plan_keeps_question
+                if self.on(plan_keeps_question.NAME):
+                    plan_keeps_question.apply(run)
+                # <<< adaptation: plan_keeps_question
                 await candidate_analysis.measure_seed(run)
             cap = ctx.budget.max_rounds or int(self.param("rounds", 6))
             round_costs: list[float] = []

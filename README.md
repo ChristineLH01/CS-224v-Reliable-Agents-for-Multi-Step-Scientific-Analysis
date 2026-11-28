@@ -195,18 +195,21 @@ Our changes to SHELDON, each switched on by name in `agent.adaptations`. With no
 as in `configs/sheldon.yaml`) SHELDON runs unmodified, as above; with any on, the driver runs
 `bmb_sheldon/adapted/`: SHELDON's own run loop with a marked hook for `early_stop` (a test keeps
 the copy equal to SHELDON's), and, for `coordinated_tests`, its own version of SHELDON's test
-stage, which runs the same steps (a test pins SHELDON's). `[all]` turns on every adaptation, and the
-run name lists them.
+stage, which runs the same steps (a test pins SHELDON's). `[all]` turns on every adaptation, the
+adapted SHELDON. The run name lists what is on.
 
 ```bash
 uv run bmbench run -c configs/sheldon.yaml --set 'agent.adaptations=[early_stop]'  # one adaptation
-uv run bmbench run -c configs/sheldon.yaml --set 'agent.adaptations=[all]'         # every adaptation
+uv run bmbench run -c configs/sheldon.yaml --set 'agent.adaptations=[all]'         # the adapted SHELDON
+uv run bmbench run -c configs/sheldon.yaml --set 'agent.adaptations=[early_stop, coordinated_tests, plan_keeps_question]'  # on luna alone
 ```
 
 | Adaptation | What it does |
 |---|---|
 | `early_stop` | Ends the run after a round early, before the round cap, once the settled case is closed, then finalizes as usual (stop reason `settled`). One extra tool-less call reads the record; fixed rules decide, from SHELDON's own verdicts: the lead answers the whole question, has at least 1 supporting and no refuting observation, there is at least one rival hypothesis and each has more refuting than supporting observations, and no untested rival or open issue is left (an issue about a rival already ruled out, or a caveat that points to no different answer, does not count). `scripts/replay_early_stop.py` replays the check on a finished run. |
 | `coordinated_tests` | The tests of a round build on what the attempt already has and work around each other, instead of each reading SHELDON's raw log back, downloading again what others already have, and holding the round. **Brief:** a test's prompt ends with the observations so far (with their retrieval ids and verdicts), the downloads and lookups already made (from SHELDON's record: retrieval id, URL, outcome, files written), the input files and the files earlier stages and tests wrote. **Ids:** each command's result starts with its retrieval id (`[r57]`), so a test cites it without looking it up. **Folders:** each test's shell opens in its own folder (`/workspace/tests/r<round>-<hypothesis>`). **Grace window:** once every other test of the round has finished and 7 minutes have passed, each further result the last test gets says the round is waiting on it and asks it to finish the check it is on and submit; nothing is stopped. Call allowances stay SHELDON's. |
+| `routed_calls` | Round 1's explore and finalize go to a stronger model (`routed_model`, default `gpt-6.1-sol`), and every other call stays on `agent.model`. The first hypotheses are written in round 1's explore, and on luna the answers SHELDON misses are knowledge luna lacks: luna's own survey shows it the diphenhydramine ion, but only sol names the drug. Once an answer is among the hypotheses, luna's tests confirm it. At finalize, luna can follow a record's framing to the other reading of an ambiguous question. A wrapper on the run's LLM sets `model=` on calls tagged `session.explore` while a round in `routed_explore_rounds` (default `[1]`) is open, and on `finalize` unless `routed_finalize: false`. These are SHELDON `params`, and the run name spells them out (`routed-calls-explore1-finalize`). When a conversation moves to another model, the transport replays earlier replies without their encrypted reasoning. Each call is priced at its own model's rate (`agent.usd_per_mtok_by_model`, filled with sol's list price [2.0, 0.10, 10.0] when not given), and `result.json` splits tokens by model (`tokens.by_model`). `doctor --auth-check` also continues a conversation on the routed model. |
+| `plan_keeps_question` | From experiments/silin (9793c20). It fixes a gap in SHELDON itself, not in our integration. SHELDON's plan splits the statement into `situation`, which every stage before finalize sees, and `deliverable`, which only finalize sees. The split is accepted whenever `situation` is long enough, so the question can end up in `deliverable`: the whole run then works without knowing what was asked. After plan, this checks that every `?` sentence of `## Question` (or its first sentence) is in `situation`. If one is missing, `situation` becomes the whole statement and `deliverable` is emptied, which is SHELDON's own fallback for a rejected plan. No model call. |
 
 ## Repository layout
 

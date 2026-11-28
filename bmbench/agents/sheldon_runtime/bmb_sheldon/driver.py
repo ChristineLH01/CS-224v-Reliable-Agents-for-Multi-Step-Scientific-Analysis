@@ -3,12 +3,14 @@
     stdin    the problem prompt (prompts/problem.md, rendered by bmbench)
     env      BMB_SHELDON_CONFIG  JSON: {"sheldon": <SHELDON Config fields>, "usd_per_mtok": [...],
                                        "adaptations": [...], "workdir": "/workspace",
-                                       "home": "/home/agent/.sheldon"}
+                                       "home": "/home/agent/.sheldon",
+                                       "usd_per_mtok_by_model": {model: [...]}, optional}
              LITELLM_BASE_URL, LITELLM_API_KEY   the model endpoint (the key passed by name)
     argv     --time-limit S   the attempt's limit: SHELDON's `max_seconds`, and the moment
                               its running commands are stopped (see watchdog.py)
              --selftest       the whole loop offline, against SHELDON's scripted FakeLLM
-             --ping           four tiny real calls: plain, tool round trip, multi-turn, structured
+             --ping           four tiny real calls: plain, tool round trip, multi-turn, structured;
+                              with `routed_calls` on, the conversation continued on the routed model
     stdout   JSON lines: {"type": "start", ...} then {"type": "result", ...}
 
 SHELDON runs through its own `run_experiment`, unmodified; this module only builds
@@ -95,7 +97,8 @@ def make_llm(cfg: Any, conf: dict[str, Any]) -> Any:
         raise RuntimeError("LITELLM_BASE_URL and LITELLM_API_KEY must be set (invalid api key: none given)")
     return ResponsesLLM(base_url=base, api_key=key, usd_per_mtok=conf.get("usd_per_mtok"), model=cfg.model,
                         effort=cfg.effort, max_tokens=cfg.max_tokens, thinking=cfg.thinking,
-                        cache=DiskCache(enabled=False), concurrency=4, trace_prompts=cfg.trace_prompts)
+                        cache=DiskCache(enabled=False), concurrency=4, trace_prompts=cfg.trace_prompts,
+                        usd_per_mtok_by_model=conf.get("usd_per_mtok_by_model") or {})
 
 
 def quiet_stream_shutdown(loop: asyncio.AbstractEventLoop) -> None:
@@ -184,8 +187,22 @@ async def run_sheldon(prompt: str, conf: dict[str, Any], time_limit_s: float, ou
         result["early_stop"] = extra["early_stop"]
     if "coordinated_tests" in extra:  # briefs, tests the grace window reminded
         result["coordinated_tests"] = extra["coordinated_tests"]
+    if "routed_calls" in extra:  # the routed model and how many calls went to it, by round and tag
+        result["routed_calls"] = extra["routed_calls"]
+    if "plan_keeps_question" in extra:  # whether the plan split kept the question, or was undone
+        result["plan_keeps_question"] = extra["plan_keeps_question"]
     emit(out, "result", **result)
     return result
+
+
+def routed_model(conf: dict[str, Any]) -> str | None:
+    """The model `routed_calls` sends calls to, or None when the change is off."""
+    from bmb_sheldon.adapted import resolve, routed_calls  # noqa: PLC0415
+
+    if routed_calls.NAME not in resolve(conf.get("adaptations")):
+        return None
+    params = dict((conf.get("sheldon") or {}).get("params") or {})
+    return str(params.get("routed_model") or routed_calls.DEFAULT_MODEL)
 
 
 async def ping(conf: dict[str, Any], out: Any) -> dict[str, Any]:
@@ -218,13 +235,20 @@ async def ping(conf: dict[str, Any], out: Any) -> dict[str, Any]:
         s = await llm.complete("Which species is the gene BRCA1 best known from? Answer as JSON.", schema=Organism,
                                tag="ping")
         checks["structured"] = s.parsed is not None and "sapiens" in s.parsed.species.lower()
+        routed = routed_model(conf)
+        if routed and routed != cfg.model:
+            # the conversation so far, continued on the routed model: its replies came from the
+            # run's model, so this also checks that their reasoning is left out
+            c3 = await llm.converse("Reply with the token in upper case, nothing else.", tools=[tool],
+                                    execute=execute, history=c.messages, max_iterations=2, model=routed, tag="ping")
+            checks[f"routed model {routed}"] = token.upper() in c3.text.replace(" ", "")
         error = ""
     except Exception as e:  # noqa: BLE001
         error = f"{type(e).__name__}: {e}"
     finally:
         with contextlib.suppress(Exception):
             await llm.aclose()
-    ok = not error and len(checks) == 4 and all(checks.values())
+    ok = not error and len(checks) >= 4 and all(checks.values())
     result = {"answer": "OK" if ok else "", "final_text": "OK" if ok else f"FAILED {checks} {error}".strip(),
               "error": error, "checks": checks, "model": cfg.model, "effort": cfg.effort,
               "usage": llm.total.to_dict()}
@@ -266,6 +290,20 @@ def selftest(conf: dict[str, Any], out: Any) -> bool:
             checks["tests briefed"] = sum(e.get("kind") == "coordinated_tests.brief" for e in events) >= len(ran) > 0
             checks["results show retrieval ids"] = any(
                 e.get("kind") == "tool" and str(e.get("summary", "")).startswith("[r") for e in events)
+        if "routed_calls" in resolve(conf.get("adaptations")):  # what the routing settings send, and nothing else
+            from bmb_sheldon.adapted import routed_calls as rc  # noqa: PLC0415
+
+            params = dict((conf.get("sheldon") or {}).get("params") or {})
+            router = rc.Router.from_params(None, lambda k, d=None: params.get(k, d))
+            calls = (result.get("routed_calls") or {}).get("calls") or {}
+
+            def expected(key: str) -> bool:  # keys read "r<round> <tag>"
+                r, _, tag = key.partition(" ")
+                return ((rc.matches(tag, rc.EXPLORE_TAGS) and int(r[1:]) in router.explore_rounds)
+                        or (router.finalize and rc.matches(tag, (rc.FINALIZE_TAG,))))
+
+            checks["round-1 explore routed"] = any(k.startswith("r1 ") and "explore" in k for k in calls)
+            checks["nothing else routed"] = all(expected(k) for k in calls)
         if Path("/etc/profile.d/00-oom-first.sh").exists():  # in the sandbox image
             checks["commands first in line for the OOM killer"] = any(
                 "oom_score_adj=1000" in str(o.get("summary")) for o in ran)

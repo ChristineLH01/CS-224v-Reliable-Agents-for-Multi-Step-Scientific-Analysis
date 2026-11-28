@@ -17,10 +17,17 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-#: bmbench's changes to SHELDON, in the order they were added; `all` means these. The
-#: same names as bmb_sheldon.adapted.ADAPTATIONS (the runtime's registry; a test keeps
-#: the two equal).
-SHELDON_ADAPTATIONS = ("early_stop", "coordinated_tests")
+#: bmbench's changes to SHELDON, in the order they were added. The same names as
+#: bmb_sheldon.adapted.ADAPTATIONS (the runtime's registry; a test keeps the two equal).
+SHELDON_ADAPTATIONS = ("early_stop", "coordinated_tests", "routed_calls", "plan_keeps_question")
+#: What `all` means (bmb_sheldon.adapted.ALL): the adapted SHELDON, every change.
+SHELDON_ALL = SHELDON_ADAPTATIONS
+#: Where `routed_calls` sends its calls unless agent.sheldon.params.routed_model says
+#: otherwise (bmb_sheldon.adapted.routed_calls.DEFAULT_MODEL; a test keeps the two equal).
+ROUTED_MODEL = "gpt-6.1-sol"
+#: ROUTED_MODEL's (input, cached input, output) USD/Mtok, the list price configs/codex.yaml
+#: uses for it; filled into agent.usd_per_mtok_by_model when a run routes to it unpriced
+ROUTED_PRICE = [2.0, 0.10, 10.0]
 
 #: Auth variables forwarded (by name, never by value on a command line) into the sandbox.
 SECRET_ENV = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY")
@@ -70,9 +77,14 @@ class AgentConfig:
     # configs/sheldon.yaml. `model` and `effort` come from above.
     sheldon: dict[str, Any] = field(default_factory=dict)
     # SHELDON only: bmbench's changes to it, by name (SHELDON_ADAPTATIONS), or [all] for
-    # every one. Empty: baseline SHELDON. Resolved to the explicit list when the config is
-    # loaded, so the run folder and its config.yaml name exactly what ran.
+    # every one that keeps the run on one model (SHELDON_ALL). Empty: baseline SHELDON.
+    # Resolved to the explicit list when the config is loaded, so the run folder and its
+    # config.yaml name exactly what ran.
     adaptations: list[str] = field(default_factory=list)
+    # SHELDON only: (input, cached input, output) USD per million tokens for each model
+    # other than `model` that calls go to (routed_calls' routed_model). Each call is
+    # priced at its own model's rate.
+    usd_per_mtok_by_model: dict[str, list[float]] = field(default_factory=dict)
 
 
 @dataclass
@@ -154,13 +166,29 @@ def auto_run_name(cfg: RunConfig) -> str:
         parts.append(f"{rounds}-rounds" if rounds else "no-round-cap")
         adaptations = resolve_adaptations(a.adaptations)
         if adaptations:  # every change named, so a later [all] with more changes gets its own folder
-            parts.append("+".join(n.replace("_", "-") for n in adaptations))
+            parts.append("+".join(routed_name(a) if n == "routed_calls" else n.replace("_", "-")
+                                  for n in adaptations))
     return "_".join([*parts, f"timeout-{limit}", attempts])
 
 
+def routed_name(a: AgentConfig) -> str:
+    """`routed-calls-explore1-finalize` and the like: what is routed, spelled out, so a
+    change of routing never shares a run folder (the model too, when not ROUTED_MODEL)."""
+    params = (a.sheldon or {}).get("params") or {}
+    rounds = params.get("routed_explore_rounds", [1])
+    rounds = [rounds] if isinstance(rounds, (int, str)) else list(rounds)
+    model = str(params.get("routed_model") or ROUTED_MODEL)
+    name = "routed-calls-explore" + "".join(str(int(r)) for r in rounds)
+    if params.get("routed_finalize", True):
+        name += "-finalize"
+    if model != ROUTED_MODEL:
+        name += "-" + model.replace(".", "-")
+    return name
+
+
 def resolve_adaptations(names: Any) -> list[str]:
-    """The explicit list `agent.adaptations` means: `all` expanded, unknown names refused,
-    duplicates dropped, in the order of SHELDON_ADAPTATIONS."""
+    """The explicit list `agent.adaptations` means: `all` expanded (to SHELDON_ALL), unknown
+    names refused, duplicates dropped, in the order of SHELDON_ADAPTATIONS."""
     if isinstance(names, str):
         names = [names]
     given = [str(n).strip() for n in (names or []) if str(n).strip()]
@@ -168,7 +196,7 @@ def resolve_adaptations(names: Any) -> list[str]:
     if unknown:
         raise ValueError(f"unknown SHELDON adaptation(s): {', '.join(unknown)}; "
                          f"known: {', '.join(SHELDON_ADAPTATIONS)} (or all)")
-    wanted = set(SHELDON_ADAPTATIONS) if "all" in given else set(given)
+    wanted = (set(given) - {"all"}) | (set(SHELDON_ALL) if "all" in given else set())
     return [n for n in SHELDON_ADAPTATIONS if n in wanted]
 
 
@@ -234,7 +262,28 @@ def load_config(path: str | Path | None, overrides: list[str] | None = None) -> 
         if agent.get("type", AgentConfig.type) != "sheldon":
             raise ValueError("agent.adaptations is for the SHELDON agent only")
         agent["adaptations"] = resolve_adaptations(agent["adaptations"])
+    if isinstance(agent, dict):
+        check_model_prices(agent)
     return _build(RunConfig, data, "")
+
+
+def check_model_prices(agent: dict[str, Any]) -> None:
+    """Every model a SHELDON run sends calls to has a price: the run's own model through
+    usd_per_mtok, any other through usd_per_mtok_by_model."""
+    prices = agent.get("usd_per_mtok_by_model") or {}
+    if prices and agent.get("type", AgentConfig.type) != "sheldon":
+        raise ValueError("agent.usd_per_mtok_by_model is for the SHELDON agent only")
+    for model, p in prices.items():
+        if not (isinstance(p, list) and len(p) == 3 and all(isinstance(x, (int, float)) for x in p)):
+            raise ValueError(f"agent.usd_per_mtok_by_model.{model}: give [input, cached input, output] USD/Mtok")
+    if "routed_calls" in (agent.get("adaptations") or []):
+        params = ((agent.get("sheldon") or {}).get("params") or {})
+        routed = str(params.get("routed_model") or ROUTED_MODEL)
+        if routed != str(agent.get("model", AgentConfig.model)) and routed not in prices:
+            if routed != ROUTED_MODEL:
+                raise ValueError(f"routed_calls sends calls to {routed}: give its price in "
+                                 f"agent.usd_per_mtok_by_model.{routed}")
+            agent["usd_per_mtok_by_model"] = {**prices, routed: list(ROUTED_PRICE)}  # recorded in config.yaml
 
 
 def load_dotenv(path: str | Path | None = None) -> None:

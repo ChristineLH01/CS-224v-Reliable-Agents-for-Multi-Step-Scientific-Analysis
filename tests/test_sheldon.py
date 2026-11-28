@@ -243,14 +243,19 @@ def test_no_nudge_for_an_empty_answer(tmp_path, monkeypatch):
 def test_adaptation_names_match_the_runtime_registry():
     import importlib.util  # noqa: PLC0415
 
-    from bmbench.config import SHELDON_ADAPTATIONS  # noqa: PLC0415
+    from bmbench.config import ROUTED_MODEL, SHELDON_ADAPTATIONS, SHELDON_ALL  # noqa: PLC0415
 
-    path = ROOT / "bmbench/agents/sheldon_runtime/bmb_sheldon/adapted/__init__.py"
-    spec = importlib.util.spec_from_file_location("bmb_adapted_names", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)  # imports nothing from SHELDON
-    assert mod.ADAPTATIONS == SHELDON_ADAPTATIONS
-    assert mod.resolve(["all"]) == list(SHELDON_ADAPTATIONS)
+    def load(name):  # these modules import nothing from SHELDON
+        path = ROOT / f"bmbench/agents/sheldon_runtime/bmb_sheldon/adapted/{name}.py"
+        spec = importlib.util.spec_from_file_location(f"bmb_adapted_{name}", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    mod = load("__init__")
+    assert mod.ADAPTATIONS == SHELDON_ADAPTATIONS and mod.ALL == SHELDON_ALL
+    assert mod.resolve(["all"]) == list(SHELDON_ALL)
+    assert load("routed_calls").DEFAULT_MODEL == ROUTED_MODEL
 
 
 def test_adaptations_resolve_into_the_run_name_and_the_sandbox_config():
@@ -260,12 +265,15 @@ def test_adaptations_resolve_into_the_run_name_and_the_sandbox_config():
     whole = load_config("configs/sheldon.yaml", ["agent.adaptations=[all]"])
     swapped = load_config("configs/sheldon.yaml", ["agent.adaptations=[coordinated_tests, early_stop]"])
     assert one.agent.adaptations == ["early_stop"]
-    assert whole.agent.adaptations == swapped.agent.adaptations == ["early_stop", "coordinated_tests"]
+    assert swapped.agent.adaptations == ["early_stop", "coordinated_tests"]
+    assert whole.agent.adaptations == ["early_stop", "coordinated_tests", "routed_calls", "plan_keeps_question"]
     assert one.run_name == "mini_sheldon_gpt-6-luna_high_3-rounds_early-stop_timeout-1h_3-attempts"
-    assert whole.run_name == swapped.run_name == \
-        "mini_sheldon_gpt-6-luna_high_3-rounds_early-stop+coordinated-tests_timeout-1h_3-attempts"
+    assert swapped.run_name == "mini_sheldon_gpt-6-luna_high_3-rounds_early-stop+coordinated-tests_timeout-1h_3-attempts"
+    assert whole.run_name == ("mini_sheldon_gpt-6-luna_high_3-rounds_early-stop+coordinated-tests"
+                              "+routed-calls-explore1-finalize+plan-keeps-question_timeout-1h_3-attempts")
+    assert whole.agent.usd_per_mtok_by_model == {"gpt-6.1-sol": [2.0, 0.10, 10.0]}  # the routed model's list price
     conf = json.loads(make_agent(whole.agent).env()["BMB_SHELDON_CONFIG"])
-    assert conf["adaptations"] == ["early_stop", "coordinated_tests"]
+    assert conf["adaptations"] == ["early_stop", "coordinated_tests", "routed_calls", "plan_keeps_question"]
     assert json.loads(agent().env()["BMB_SHELDON_CONFIG"])["adaptations"] == []
     with pytest.raises(ValueError, match="unknown SHELDON adaptation"):
         load_config("configs/sheldon.yaml", ["agent.adaptations=[early-stop]"])
@@ -283,3 +291,52 @@ def test_early_stop_checks_in_the_transcript():
     late = {"round": 2, "hypothesis": "h7", "after_s": 420}
     assert _event_line("coordinated_tests.grace", late) == (
         "grace window: the round's other tests finished 7 min ago; the test of h7 is told the round is waiting on it")
+
+
+def test_routed_calls_reach_the_driver_and_each_model_is_priced_at_its_rate(tmp_path):
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text("agent: {type: sheldon, model: gpt-6-luna, usd_per_mtok: [0.1, 0.01, 0.5],\n"
+                   "        adaptations: [all],\n"
+                   "        usd_per_mtok_by_model: {gpt-6.1-sol: [2.0, 0.1, 10.0]}}\n")
+    loaded = load_config(cfg)
+    assert loaded.agent.adaptations == ["early_stop", "coordinated_tests", "routed_calls", "plan_keeps_question"]
+    assert "early-stop+coordinated-tests+routed-calls-explore1-finalize+plan-keeps-question_timeout" in loaded.run_name
+    other = load_config(cfg, ["agent.sheldon={params: {routed_explore_rounds: [1, 2]}}"])
+    assert "+routed-calls-explore12-finalize+" in other.run_name  # routing settings get their own folder
+    plain = load_config(cfg, ["agent.sheldon={params: {routed_finalize: false}}"])
+    assert "+routed-calls-explore1+" in plain.run_name
+    a = SheldonAgent(loaded.agent)
+    conf = json.loads(a.env()["BMB_SHELDON_CONFIG"])
+    assert conf["usd_per_mtok_by_model"] == {"gpt-6.1-sol": [2.0, 0.1, 10.0]}
+    # the proxy reports prefixed names, with dots turned into dashes
+    assert a.priced_model("system.ai.gpt-6.1-sol") == "gpt-6.1-sol"
+    assert a.priced_model("system.ai.gpt-6-1-sol") == "gpt-6.1-sol"
+    assert a.priced_model("system.ai.gpt-6-luna") == "gpt-6-luna" and a.priced_model("") == "gpt-6-luna"
+    run = tmp_path / "agent_session" / "sheldon" / "runs" / "r" / "traces"
+    run.mkdir(parents=True)
+    events = [{"kind": "llm", "model": "system.ai.gpt-6-luna", "usage": _usage(1_000_000, 0)},
+              {"kind": "llm", "model": "system.ai.gpt-6-1-sol", "usage": _usage(1_000_000, 0)}]
+    with gzip.open(run / "problem.jsonl.gz", "wt") as f:
+        f.write("\n".join(json.dumps(e) for e in events) + "\n")
+    tokens = a.session_usage(tmp_path / "agent_session")
+    assert tokens["input_tokens"] == 2_000_000 and set(tokens["by_model"]) == {"gpt-6-luna", "gpt-6.1-sol"}
+    assert a.cost_from_tokens(tokens) == pytest.approx(0.1 + 2.0 + 10 * (0.01 + 0.1) / 1e6)
+
+
+def test_routed_calls_need_a_price_for_the_routed_model(tmp_path):
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text("agent: {type: sheldon, model: gpt-6-luna, adaptations: [routed_calls]}\n")
+    assert load_config(cfg).agent.usd_per_mtok_by_model == {"gpt-6.1-sol": [2.0, 0.10, 10.0]}  # filled in
+    cfg.write_text("agent: {type: sheldon, model: gpt-6-luna, adaptations: [routed_calls],\n"
+                   "        sheldon: {params: {routed_model: gpt-7}}}\n")
+    with pytest.raises(ValueError, match="give its price"):  # another model needs its price given
+        load_config(cfg)
+    cfg.write_text("agent: {type: sheldon, model: gpt-6-luna, adaptations: [routed_calls],\n"
+                   "        sheldon: {params: {routed_model: gpt-6-luna}}}\n")
+    assert load_config(cfg).agent.adaptations == ["routed_calls"]  # the run's own model needs no extra price
+    cfg.write_text("agent: {type: codex, usd_per_mtok_by_model: {gpt-6.1-sol: [2.0, 0.1, 10.0]}}\n")
+    with pytest.raises(ValueError, match="SHELDON agent only"):
+        load_config(cfg)
+    cfg.write_text("agent: {type: sheldon, usd_per_mtok_by_model: {gpt-6.1-sol: [2.0, 10.0]}}\n")
+    with pytest.raises(ValueError, match="cached input"):
+        load_config(cfg)
