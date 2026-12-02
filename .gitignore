@@ -9,3 +9,6 @@ __pycache__/
 .pytest_cache/
 .DS_Store
 .ruff_cache/
+
+# Our own experiment scripts (replays, analyses): kept local.
+scripts/

@@ -270,7 +270,7 @@ def test_adaptations_resolve_into_the_run_name_and_the_sandbox_config():
     assert one.run_name == "mini_sheldon_gpt-6-luna_high_3-rounds_early-stop_timeout-1h_3-attempts"
     assert swapped.run_name == "mini_sheldon_gpt-6-luna_high_3-rounds_early-stop+coordinated-tests_timeout-1h_3-attempts"
     assert whole.run_name == ("mini_sheldon_gpt-6-luna_high_3-rounds_early-stop+coordinated-tests"
-                              "+routed-calls-explore1-finalize+plan-keeps-question_timeout-1h_3-attempts")
+                              "+routed-calls+plan-keeps-question_timeout-1h_3-attempts")
     assert whole.agent.usd_per_mtok_by_model == {"gpt-6.1-sol": [2.0, 0.10, 10.0]}  # the routed model's list price
     conf = json.loads(make_agent(whole.agent).env()["BMB_SHELDON_CONFIG"])
     assert conf["adaptations"] == ["early_stop", "coordinated_tests", "routed_calls", "plan_keeps_question"]
@@ -300,7 +300,7 @@ def test_routed_calls_reach_the_driver_and_each_model_is_priced_at_its_rate(tmp_
                    "        usd_per_mtok_by_model: {gpt-6.1-sol: [2.0, 0.1, 10.0]}}\n")
     loaded = load_config(cfg)
     assert loaded.agent.adaptations == ["early_stop", "coordinated_tests", "routed_calls", "plan_keeps_question"]
-    assert "early-stop+coordinated-tests+routed-calls-explore1-finalize+plan-keeps-question_timeout" in loaded.run_name
+    assert "early-stop+coordinated-tests+routed-calls+plan-keeps-question_timeout" in loaded.run_name
     other = load_config(cfg, ["agent.sheldon={params: {routed_explore_rounds: [1, 2]}}"])
     assert "+routed-calls-explore12-finalize+" in other.run_name  # routing settings get their own folder
     plain = load_config(cfg, ["agent.sheldon={params: {routed_finalize: false}}"])

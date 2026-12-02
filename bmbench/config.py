@@ -172,18 +172,19 @@ def auto_run_name(cfg: RunConfig) -> str:
 
 
 def routed_name(a: AgentConfig) -> str:
-    """`routed-calls-explore1-finalize` and the like: what is routed, spelled out, so a
-    change of routing never shares a run folder (the model too, when not ROUTED_MODEL)."""
+    """`routed-calls` for the default routing (round 1's explore and finalize on
+    ROUTED_MODEL); any other routing spelled out, so it never shares a run folder:
+    `routed-calls-explore12-finalize`, `routed-calls-explore1` (finalize not routed), and
+    the model when it is not ROUTED_MODEL."""
     params = (a.sheldon or {}).get("params") or {}
     rounds = params.get("routed_explore_rounds", [1])
-    rounds = [rounds] if isinstance(rounds, (int, str)) else list(rounds)
+    rounds = [int(r) for r in ([rounds] if isinstance(rounds, (int, str)) else rounds)]
+    finalize = bool(params.get("routed_finalize", True))
     model = str(params.get("routed_model") or ROUTED_MODEL)
-    name = "routed-calls-explore" + "".join(str(int(r)) for r in rounds)
-    if params.get("routed_finalize", True):
-        name += "-finalize"
-    if model != ROUTED_MODEL:
-        name += "-" + model.replace(".", "-")
-    return name
+    if rounds == [1] and finalize and model == ROUTED_MODEL:
+        return "routed-calls"
+    name = "routed-calls-explore" + "".join(str(r) for r in rounds) + ("-finalize" if finalize else "")
+    return name + ("" if model == ROUTED_MODEL else "-" + model.replace(".", "-"))
 
 
 def resolve_adaptations(names: Any) -> list[str]:
