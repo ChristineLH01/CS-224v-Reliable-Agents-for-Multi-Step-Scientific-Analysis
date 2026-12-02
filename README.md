@@ -1,8 +1,30 @@
 # Reliable Agents for Multi-Step Scientific Analysis: BioMysteryBench
 
-`bmbench` is an evaluation harness that runs coding agents on
-[BioMysteryBench](https://www.anthropic.com/research/Evaluating-Claude-For-Bioinformatics-With-BioMysteryBench).
-It makes several attempts at each problem and measures **accuracy** and **consistency**.
+Can hypothesis-driven investigation make AI agents accurate and consistent on scientific
+analyses that take many dependent steps, from raw data to a final answer? This project studies
+that question on [BioMysteryBench](https://www.anthropic.com/research/Evaluating-Claude-For-Bioinformatics-With-BioMysteryBench)
+by adapting [SHELDON](https://github.com/stanford-oval/sheldon), a hypothesis-driven scientific
+reasoning agent, to multi-step bioinformatics analysis in a sandboxed computing environment.
+
+In these analyses, early errors carry into later steps, and several analysis paths are often
+plausible at each step. General coding agents follow a single line of analysis in a growing
+context, and rarely revisit alternatives once an early choice is made. SHELDON instead keeps a
+set of competing hypotheses, gathers observations that tell them apart, and records which
+observations support or refute each one.
+
+The repository has two parts:
+
+- **Adapted SHELDON**, the main contribution: SHELDON with four adaptations for multi-step
+  analysis, switched on together with `agent.adaptations: [all]` (see [Adapted SHELDON](#adapted-sheldon)).
+  - `early_stop`: end the run once the case is closed.
+  - `coordinated_tests`: a round's tests build on shared findings and stay out of each other's way.
+  - `routed_calls`: a stronger model writes the first hypotheses and the final answer; a
+    cheaper model does the testing.
+  - `plan_keeps_question`: every stage works on the question that was asked.
+- **`bmbench`**, the evaluation harness the experiments are built on. It runs the coding-agent
+  baselines (the Claude Code and Codex CLIs), SHELDON unmodified, and adapted SHELDON under the
+  same sandbox, prompt, judge and metrics. It makes several attempts at each problem and
+  measures **accuracy** and **consistency** across attempts.
 
 BioMysteryBench problems are written by bioinformatics experts. Metadata was removed from real
 datasets, and the agent must recover it through analysis, e.g. "Which gene was knocked out in
@@ -16,14 +38,8 @@ these RNA-seq samples?". The answers are short, but reaching them takes many ana
 
 `mini` is our own selection (listed in `bmbench/dataset.py`), and our experiments run on it.
 
-The harness runs the **Claude Code CLI** (`claude -p`), the **Codex CLI** (`codex exec`) and
-**SHELDON** (the [hypothesis-driven reasoning harness](https://github.com/stanford-oval/sheldon);
-see [SHELDON](#sheldon)), all unmodified, and **adapted SHELDON**, SHELDON with our changes
-switched on (see [Adapted SHELDON](#adapted-sheldon)). The sandbox, prompt, judge and metrics do
-not depend on the agent, so the agents are compared under the same conditions.
-
 **Terms:** a *problem* is one BioMysteryBench item (its question plus its data); an *attempt* is
-one independent run of the agent on a problem, in a fresh sandbox.
+one independent run of an agent on a problem, in a fresh sandbox.
 
 ## Setup
 
