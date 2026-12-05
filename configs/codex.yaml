@@ -1,0 +1,33 @@
+# Codex (unchanged) on BioMysteryBench, under the same sandbox, prompt, limits and
+# judge as configs/claude_code.yaml.
+# The model is reached through the LiteLLM proxy in LITELLM_BASE_URL (.env).
+# The run folder is named from the settings (see auto_run_name in bmbench/config.py).
+n_attempts: 3           # attempts per problem
+concurrency: 2
+
+dataset:
+  name: mini            # preview (5 problems) | mini (10) | heldout (6) | full (90); see README, Datasets
+  problem_ids: null     # null = every problem in the dataset
+  human_solvable: null  # or "yes" / "no"
+  delete_after_problem: true
+
+agent:
+  type: codex
+  model: gpt-6.1-sol
+  effort: high
+  usd_per_mtok: [2.0, 0.10, 10.0]   # input, cached input, output: OpenAI list price, for the cost estimate
+  finalize_on_timeout: true
+  finalize_timeout_s: 300   # the closing window after the time limit: one "best answer now" turn
+  max_nudges: 1
+
+sandbox:
+  cpus: 4
+  memory: 3.5g
+  timeout_s: 3600     # 1 h wall clock per attempt
+  network: allowlist
+  keep_workspace: false
+
+grader:
+  auto: true
+  model: claude-opus-5-5   # claude -p on the Claude subscription
+  effort: medium
